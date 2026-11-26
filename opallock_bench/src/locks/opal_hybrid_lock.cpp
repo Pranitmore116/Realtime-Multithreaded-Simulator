@@ -80,7 +80,9 @@ void OpalHybridLock::SmoGuard::unlock() noexcept {
 
 OpalHybridLock::OpalHybridLock(BatcherConfig batch_config, void* default_node_payload)
     : default_node_payload_(default_node_payload),
-      batcher_(batch_config) {}
+      batcher_(batch_config) {
+    combiner_completions_.reserve(batcher_.capacity());
+}
 
 OpalHybridLock::~OpalHybridLock() {
     shutdown();
@@ -109,18 +111,15 @@ bool OpalHybridLock::try_submit_update(const UpdateBatchTask& task) noexcept {
     return batcher_.try_enqueue(task, nullptr) == BatchSubmitStatus::Enqueued;
 }
 
-std::size_t OpalHybridLock::drain_under_data_gate_locked(
-    std::size_t batch_limit,
-    std::vector<BatchCompletion*>& completions_buf
-) noexcept {
-    completions_buf.clear();
+std::size_t OpalHybridLock::drain_under_data_gate_locked(std::size_t batch_limit) noexcept {
+    combiner_completions_.clear();
     data_gate_.lock();
     const std::uint64_t entry_v = version_.load(std::memory_order_relaxed);
     version_.store(entry_v + 1ULL, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     const std::size_t processed =
-        batcher_.drain_ready_tasks(default_node_payload_, batch_limit, completions_buf);
+        batcher_.drain_ready_tasks(default_node_payload_, batch_limit, combiner_completions_);
 
     // Publish even version BEFORE waking synchronous callers so readers observe
     // committed state immediately once submit_update_and_wait() returns.
@@ -131,8 +130,8 @@ std::size_t OpalHybridLock::drain_under_data_gate_locked(
     }
     data_gate_.unlock();
 
-    if (!completions_buf.empty()) {
-        UpdateBatcher::notify_completions(completions_buf, /*cancelled=*/false);
+    if (!combiner_completions_.empty()) {
+        UpdateBatcher::notify_completions(combiner_completions_, /*cancelled=*/false);
     }
     return processed;
 }
@@ -148,9 +147,7 @@ std::size_t OpalHybridLock::flush_pending_updates(std::size_t batch_limit) {
         cpu_relax();
     }
 
-    std::vector<BatchCompletion*> completions;
-    completions.reserve(batcher_.capacity());
-    const std::size_t processed = drain_under_data_gate_locked(batch_limit, completions);
+    const std::size_t processed = drain_under_data_gate_locked(batch_limit);
     batcher_.release_combiner();
     return processed;
 }
@@ -171,9 +168,6 @@ bool OpalHybridLock::submit_update_and_wait(
     }
 
     BatchCompletion completion{};
-    std::vector<BatchCompletion*> completions_buf;
-    completions_buf.reserve(batcher_.capacity());
-
     const auto submit_start = measure_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     for (;;) {
@@ -194,7 +188,7 @@ bool OpalHybridLock::submit_update_and_wait(
                 batcher_.release_combiner();
                 return false;
             }
-            (void)drain_under_data_gate_locked(batch_limit, completions_buf);
+            (void)drain_under_data_gate_locked(batch_limit);
             batcher_.release_combiner();
         } else {
             cpu_relax();
@@ -210,7 +204,7 @@ bool OpalHybridLock::submit_update_and_wait(
             }
             const auto proc_start =
                 measure_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const std::size_t count = drain_under_data_gate_locked(batch_limit, completions_buf);
+            const std::size_t count = drain_under_data_gate_locked(batch_limit);
             if (telemetry_out != nullptr && count > 0) {
                 telemetry_out->formed_batch = true;
                 telemetry_out->batch_size += count;

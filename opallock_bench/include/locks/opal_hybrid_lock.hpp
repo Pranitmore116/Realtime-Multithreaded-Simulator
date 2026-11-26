@@ -177,16 +177,14 @@ public:
     [[nodiscard]] bool is_shutdown() const noexcept { return batcher_.is_shutdown(); }
 
 private:
-    [[nodiscard]] std::size_t drain_under_data_gate_locked(
-        std::size_t batch_limit,
-        std::vector<BatchCompletion*>& completions_buf
-    ) noexcept;
+    [[nodiscard]] std::size_t drain_under_data_gate_locked(std::size_t batch_limit) noexcept;
 
     void* default_node_payload_{nullptr};
     alignas(kCacheLineBytes) std::atomic<std::uint64_t> version_{0};
     alignas(kCacheLineBytes) McsLock smo_mcs_lock_{};
     alignas(kCacheLineBytes) mutable std::shared_mutex data_gate_{};
     UpdateBatcher batcher_;
+    std::vector<BatchCompletion*> combiner_completions_;
 };
 
 static_assert(OperationAwareBatchLockable<OpalHybridLock>);

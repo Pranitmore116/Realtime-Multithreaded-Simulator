@@ -737,6 +737,10 @@ AdaptivePolicy PartitionedBPlusTree::adaptive_policy() const noexcept {
     return adaptive_controller_.current_policy_fast();
 }
 
+std::vector<AdaptiveTransitionEvent> PartitionedBPlusTree::adaptive_transition_history() const {
+    return adaptive_controller_.transition_history();
+}
+
 IndexStatus PartitionedBPlusTree::get(Key key, Value& value_out) const {
     auto& slot = metrics_.local_slot();
     AlignedThreadMetricsSlot::add_relaxed(slot.read_operations, 1ULL);

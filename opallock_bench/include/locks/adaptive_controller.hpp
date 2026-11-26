@@ -7,6 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace opallock {
 
@@ -18,6 +21,14 @@ enum class AdaptiveContentionState : std::uint8_t {
 };
 
 [[nodiscard]] std::string_view to_string(AdaptiveContentionState state) noexcept;
+
+/// Recorded transition event for post-run analysis and logging.
+struct AdaptiveTransitionEvent {
+    AdaptiveContentionState from_state{AdaptiveContentionState::LowContention};
+    AdaptiveContentionState to_state{AdaptiveContentionState::LowContention};
+    std::uint64_t timestamp_ns{0};
+    std::string trigger_reason;
+};
 
 /// Configurable thresholds, hysteresis bands, and cooldown policy.
 struct AdaptiveControllerConfig {
@@ -109,11 +120,13 @@ public:
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
     ) const;
 
+    [[nodiscard]] std::vector<AdaptiveTransitionEvent> transition_history() const;
+
     void reset(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 private:
     [[nodiscard]] AdaptivePolicy policy_for_state(AdaptiveContentionState state) const noexcept;
-    [[nodiscard]] AdaptiveContentionState compute_next_state_with_hysteresis(
+    [[nodiscard]] std::pair<AdaptiveContentionState, std::string_view> compute_next_state_with_hysteresis(
         AdaptiveContentionState current,
         const AdaptiveObservation& obs
     ) const noexcept;
@@ -134,6 +147,7 @@ private:
     std::uint64_t time_in_moderate_ns_{0};
     std::uint64_t time_in_high_ns_{0};
     std::uint64_t cooldown_activations_{0};
+    std::vector<AdaptiveTransitionEvent> transition_history_;
 
     // Lock-free cached fields for zero-mutex worker policy reads.
     alignas(kCacheLineBytes) std::atomic<std::uint8_t> cached_state_{0};

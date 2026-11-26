@@ -1,6 +1,7 @@
 #include "locks/adaptive_controller.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace opallock {
 
@@ -67,16 +68,22 @@ AdaptivePolicy AdaptivePhaseController::policy_for_state(AdaptiveContentionState
     return AdaptivePolicy{};
 }
 
-AdaptiveContentionState AdaptivePhaseController::compute_next_state_with_hysteresis(
+std::pair<AdaptiveContentionState, std::string_view>
+AdaptivePhaseController::compute_next_state_with_hysteresis(
     AdaptiveContentionState current,
     const AdaptiveObservation& obs
 ) const noexcept {
-    const bool high_trigger =
-        obs.optimistic_abort_rate >= config_.high_enter_abort_rate ||
-        obs.write_ratio >= config_.high_enter_write_ratio ||
-        obs.queue_utilization >= config_.high_enter_queue_util ||
-        obs.smo_frequency >= config_.high_enter_smo_rate ||
-        obs.avg_lock_wait_ns >= config_.high_enter_wait_ns;
+    auto high_trigger_reason = [&]() -> std::string_view {
+        if (obs.optimistic_abort_rate >= config_.high_enter_abort_rate) return "high_abort_rate";
+        if (obs.write_ratio >= config_.high_enter_write_ratio) return "high_write_ratio";
+        if (obs.queue_utilization >= config_.high_enter_queue_util) return "high_queue_utilization";
+        if (obs.smo_frequency >= config_.high_enter_smo_rate) return "high_smo_frequency";
+        if (obs.avg_lock_wait_ns >= config_.high_enter_wait_ns) return "high_lock_wait_ns";
+        return "";
+    };
+
+    const std::string_view high_reason = high_trigger_reason();
+    const bool high_trigger = !high_reason.empty();
 
     const bool high_hold =
         obs.optimistic_abort_rate >= config_.high_exit_abort_rate ||
@@ -84,10 +91,15 @@ AdaptiveContentionState AdaptivePhaseController::compute_next_state_with_hystere
         obs.queue_utilization >= config_.moderate_enter_queue_util ||
         obs.smo_frequency >= (config_.high_enter_smo_rate * 0.6);
 
-    const bool moderate_trigger =
-        obs.optimistic_abort_rate >= config_.moderate_enter_abort_rate ||
-        obs.write_ratio >= config_.moderate_enter_write_ratio ||
-        obs.queue_utilization >= config_.moderate_enter_queue_util;
+    auto moderate_trigger_reason = [&]() -> std::string_view {
+        if (obs.optimistic_abort_rate >= config_.moderate_enter_abort_rate) return "moderate_abort_rate";
+        if (obs.write_ratio >= config_.moderate_enter_write_ratio) return "moderate_write_ratio";
+        if (obs.queue_utilization >= config_.moderate_enter_queue_util) return "moderate_queue_utilization";
+        return "";
+    };
+
+    const std::string_view moderate_reason = moderate_trigger_reason();
+    const bool moderate_trigger = !moderate_reason.empty();
 
     const bool moderate_hold =
         obs.optimistic_abort_rate >= config_.moderate_exit_abort_rate ||
@@ -97,32 +109,32 @@ AdaptiveContentionState AdaptivePhaseController::compute_next_state_with_hystere
     switch (current) {
         case AdaptiveContentionState::LowContention:
             if (high_trigger) {
-                return AdaptiveContentionState::HighContention;
+                return {AdaptiveContentionState::HighContention, high_reason};
             }
             if (moderate_trigger) {
-                return AdaptiveContentionState::ModerateContention;
+                return {AdaptiveContentionState::ModerateContention, moderate_reason};
             }
-            return AdaptiveContentionState::LowContention;
+            return {AdaptiveContentionState::LowContention, ""};
 
         case AdaptiveContentionState::ModerateContention:
             if (high_trigger) {
-                return AdaptiveContentionState::HighContention;
+                return {AdaptiveContentionState::HighContention, high_reason};
             }
             if (!moderate_hold) {
-                return AdaptiveContentionState::LowContention;
+                return {AdaptiveContentionState::LowContention, "contention_dropped_below_moderate_exit"};
             }
-            return AdaptiveContentionState::ModerateContention;
+            return {AdaptiveContentionState::ModerateContention, ""};
 
         case AdaptiveContentionState::HighContention:
             if (high_hold) {
-                return AdaptiveContentionState::HighContention;
+                return {AdaptiveContentionState::HighContention, ""};
             }
             if (moderate_hold) {
-                return AdaptiveContentionState::ModerateContention;
+                return {AdaptiveContentionState::ModerateContention, "contention_eased_below_high_exit"};
             }
-            return AdaptiveContentionState::LowContention;
+            return {AdaptiveContentionState::LowContention, "contention_dropped_below_moderate_exit"};
     }
-    return current;
+    return {current, ""};
 }
 
 void AdaptivePhaseController::accumulate_elapsed_locked(std::chrono::steady_clock::time_point now) noexcept {
@@ -156,7 +168,7 @@ AdaptivePolicy AdaptivePhaseController::evaluate(
         return policy_for_state(state_);
     }
 
-    const AdaptiveContentionState desired = compute_next_state_with_hysteresis(state_, obs);
+    const auto [desired, reason] = compute_next_state_with_hysteresis(state_, obs);
     if (desired != state_) {
         const auto since_last =
             std::chrono::duration_cast<std::chrono::milliseconds>(now - last_transition_time_).count();
@@ -164,6 +176,7 @@ AdaptivePolicy AdaptivePhaseController::evaluate(
             !has_transitioned_ || (since_last >= 0 && static_cast<std::uint64_t>(since_last) >= config_.cooldown_ms);
 
         if (cooldown_expired) {
+            const AdaptiveContentionState prev = state_;
             state_ = desired;
             has_transitioned_ = true;
             last_transition_time_ = now;
@@ -171,6 +184,13 @@ AdaptivePolicy AdaptivePhaseController::evaluate(
             const auto since_start =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time_).count();
             last_transition_epoch_ns_ = since_start > 0 ? static_cast<std::uint64_t>(since_start) : 0ULL;
+
+            transition_history_.push_back(AdaptiveTransitionEvent{
+                .from_state = prev,
+                .to_state = state_,
+                .timestamp_ns = last_transition_epoch_ns_,
+                .trigger_reason = std::string(reason),
+            });
 
             const AdaptivePolicy updated = policy_for_state(state_);
             cached_state_.store(static_cast<std::uint8_t>(updated.state), std::memory_order_relaxed);
@@ -278,6 +298,11 @@ AdaptiveControllerMetrics AdaptivePhaseController::metrics_snapshot(
     };
 }
 
+std::vector<AdaptiveTransitionEvent> AdaptivePhaseController::transition_history() const {
+    std::lock_guard<std::mutex> guard(eval_mutex_);
+    return transition_history_;
+}
+
 void AdaptivePhaseController::reset(std::chrono::steady_clock::time_point now) {
     std::lock_guard<std::mutex> guard(eval_mutex_);
     state_ = AdaptiveContentionState::LowContention;
@@ -291,6 +316,7 @@ void AdaptivePhaseController::reset(std::chrono::steady_clock::time_point now) {
     time_in_moderate_ns_ = 0;
     time_in_high_ns_ = 0;
     cooldown_activations_ = 0;
+    transition_history_.clear();
     const AdaptivePolicy initial = policy_for_state(state_);
     cached_state_.store(static_cast<std::uint8_t>(initial.state), std::memory_order_relaxed);
     cached_batch_size_.store(initial.target_batch_size, std::memory_order_relaxed);

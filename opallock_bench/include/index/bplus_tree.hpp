@@ -89,6 +89,7 @@ public:
     [[nodiscard]] std::size_t partition_for_key(Key key) const noexcept;
     [[nodiscard]] IndexMetricsSnapshot collect_metrics() const;
     [[nodiscard]] AdaptivePolicy adaptive_policy() const noexcept;
+    [[nodiscard]] std::vector<AdaptiveTransitionEvent> adaptive_transition_history() const;
     void reset_metrics();
 
     /// Structural and ordering invariant verifier for correctness testing.
