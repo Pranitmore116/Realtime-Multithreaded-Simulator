@@ -2,6 +2,7 @@
 build/
 cmake-build-*/
 out/
+.vs/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
@@ -25,10 +26,19 @@ Makefile
 *.ilk
 *.exp
 
-# Generated benchmark data and plots (keep .gitkeep)
+# Generated benchmark data, logs, and plots (preserve .gitkeep)
 results/*.csv
 results/*.json
+results/raw/*.csv
+results/summary/*.csv
+results/configs/*.yaml
+results/logs/*.csv
+results/logs/*.log
 !results/.gitkeep
+!results/raw/.gitkeep
+!results/summary/.gitkeep
+!results/configs/.gitkeep
+!results/logs/.gitkeep
 figures/*.png
 figures/*.pdf
 figures/*.svg
