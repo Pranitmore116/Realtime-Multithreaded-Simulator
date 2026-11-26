@@ -32,20 +32,61 @@ struct LockContentionStats {
     std::uint64_t shared_acquisitions{0};
 };
 
+/// Telemetry snapshot for the original AdaptivePhaseController extension.
+struct AdaptiveControllerMetrics {
+    std::uint8_t current_state{0};
+    std::uint64_t state_transitions{0};
+    std::uint64_t last_transition_epoch_ns{0};
+    std::uint64_t time_in_low_ns{0};
+    std::uint64_t time_in_moderate_ns{0};
+    std::uint64_t time_in_high_ns{0};
+    std::uint64_t cooldown_activations{0};
+};
+
 /// Detailed per-thread / aggregated synchronization instrumentation snapshot.
+/// Units: all `*_ns` fields are nanoseconds; all `*_operations` / counts are event totals.
 struct IndexMetricsSnapshot {
+    // General operations
     std::uint64_t read_operations{0};
     std::uint64_t write_operations{0};
+
+    // Optimistic reads (VersionedLock & OpalHybrid)
     std::uint64_t optimistic_attempts{0};
     std::uint64_t optimistic_validations_succeeded{0};
     std::uint64_t optimistic_validations_failed{0};
     std::uint64_t optimistic_retries{0};
     std::uint64_t optimistic_fallbacks{0};
+
+    // Update batching (OpalHybrid)
+    std::uint64_t updates_submitted{0};
+    std::uint64_t updates_processed{0};
+    std::uint64_t batches_formed{0};
+    std::uint64_t max_batch_size{0};
+    std::uint64_t batch_queue_wait_ns{0};
+    std::uint64_t batch_queue_wait_samples{0};
+    std::uint64_t batch_processing_ns{0};
+    std::uint64_t batch_processing_samples{0};
+
+    // Structural modifications & MCS / RW acquisitions
+    std::uint64_t leaf_splits{0};
+    std::uint64_t internal_splits{0};
+    std::uint64_t root_splits{0};
     std::uint64_t mcs_acquisitions{0};
+    std::uint64_t mcs_wait_ns{0};
+    std::uint64_t mcs_wait_samples{0};
     std::uint64_t rw_shared_acquisitions{0};
     std::uint64_t rw_exclusive_acquisitions{0};
     std::uint64_t lock_wait_ns{0};
     std::uint64_t lock_wait_samples{0};
+
+    // Adaptive controller snapshot (when enabled)
+    AdaptiveControllerMetrics adaptive{};
+
+    [[nodiscard]] double average_batch_size() const noexcept {
+        return batches_formed > 0
+            ? static_cast<double>(updates_processed) / static_cast<double>(batches_formed)
+            : 0.0;
+    }
 };
 
 /// Cache-line-aligned per-thread atomic metric counters.
@@ -59,7 +100,22 @@ struct alignas(64) AlignedThreadMetricsSlot {
     std::atomic<std::uint64_t> optimistic_validations_failed{0};
     std::atomic<std::uint64_t> optimistic_retries{0};
     std::atomic<std::uint64_t> optimistic_fallbacks{0};
+
+    std::atomic<std::uint64_t> updates_submitted{0};
+    std::atomic<std::uint64_t> updates_processed{0};
+    std::atomic<std::uint64_t> batches_formed{0};
+    std::atomic<std::uint64_t> max_batch_size{0};
+    std::atomic<std::uint64_t> batch_queue_wait_ns{0};
+    std::atomic<std::uint64_t> batch_queue_wait_samples{0};
+    std::atomic<std::uint64_t> batch_processing_ns{0};
+    std::atomic<std::uint64_t> batch_processing_samples{0};
+
+    std::atomic<std::uint64_t> leaf_splits{0};
+    std::atomic<std::uint64_t> internal_splits{0};
+    std::atomic<std::uint64_t> root_splits{0};
     std::atomic<std::uint64_t> mcs_acquisitions{0};
+    std::atomic<std::uint64_t> mcs_wait_ns{0};
+    std::atomic<std::uint64_t> mcs_wait_samples{0};
     std::atomic<std::uint64_t> rw_shared_acquisitions{0};
     std::atomic<std::uint64_t> rw_exclusive_acquisitions{0};
     std::atomic<std::uint64_t> lock_wait_ns{0};
@@ -68,6 +124,13 @@ struct alignas(64) AlignedThreadMetricsSlot {
     static void add_relaxed(std::atomic<std::uint64_t>& counter, std::uint64_t delta) noexcept {
         const std::uint64_t cur = counter.load(std::memory_order_relaxed);
         counter.store(cur + delta, std::memory_order_relaxed);
+    }
+
+    static void record_max_relaxed(std::atomic<std::uint64_t>& counter, std::uint64_t candidate) noexcept {
+        const std::uint64_t cur = counter.load(std::memory_order_relaxed);
+        if (candidate > cur) {
+            counter.store(candidate, std::memory_order_relaxed);
+        }
     }
 };
 

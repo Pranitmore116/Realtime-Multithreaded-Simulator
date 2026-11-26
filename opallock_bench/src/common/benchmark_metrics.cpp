@@ -1,5 +1,6 @@
 #include "metrics/benchmark_metrics.hpp"
 
+#include <algorithm>
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -50,7 +51,25 @@ IndexMetricsSnapshot PerThreadMetricsRegistry::snapshot() const {
             slot.optimistic_validations_failed.load(std::memory_order_relaxed);
         total.optimistic_retries += slot.optimistic_retries.load(std::memory_order_relaxed);
         total.optimistic_fallbacks += slot.optimistic_fallbacks.load(std::memory_order_relaxed);
+
+        total.updates_submitted += slot.updates_submitted.load(std::memory_order_relaxed);
+        total.updates_processed += slot.updates_processed.load(std::memory_order_relaxed);
+        total.batches_formed += slot.batches_formed.load(std::memory_order_relaxed);
+        total.max_batch_size = std::max(
+            total.max_batch_size,
+            slot.max_batch_size.load(std::memory_order_relaxed)
+        );
+        total.batch_queue_wait_ns += slot.batch_queue_wait_ns.load(std::memory_order_relaxed);
+        total.batch_queue_wait_samples += slot.batch_queue_wait_samples.load(std::memory_order_relaxed);
+        total.batch_processing_ns += slot.batch_processing_ns.load(std::memory_order_relaxed);
+        total.batch_processing_samples += slot.batch_processing_samples.load(std::memory_order_relaxed);
+
+        total.leaf_splits += slot.leaf_splits.load(std::memory_order_relaxed);
+        total.internal_splits += slot.internal_splits.load(std::memory_order_relaxed);
+        total.root_splits += slot.root_splits.load(std::memory_order_relaxed);
         total.mcs_acquisitions += slot.mcs_acquisitions.load(std::memory_order_relaxed);
+        total.mcs_wait_ns += slot.mcs_wait_ns.load(std::memory_order_relaxed);
+        total.mcs_wait_samples += slot.mcs_wait_samples.load(std::memory_order_relaxed);
         total.rw_shared_acquisitions += slot.rw_shared_acquisitions.load(std::memory_order_relaxed);
         total.rw_exclusive_acquisitions += slot.rw_exclusive_acquisitions.load(std::memory_order_relaxed);
         total.lock_wait_ns += slot.lock_wait_ns.load(std::memory_order_relaxed);
@@ -69,7 +88,22 @@ void PerThreadMetricsRegistry::reset() {
         slot.optimistic_validations_failed.store(0, std::memory_order_relaxed);
         slot.optimistic_retries.store(0, std::memory_order_relaxed);
         slot.optimistic_fallbacks.store(0, std::memory_order_relaxed);
+
+        slot.updates_submitted.store(0, std::memory_order_relaxed);
+        slot.updates_processed.store(0, std::memory_order_relaxed);
+        slot.batches_formed.store(0, std::memory_order_relaxed);
+        slot.max_batch_size.store(0, std::memory_order_relaxed);
+        slot.batch_queue_wait_ns.store(0, std::memory_order_relaxed);
+        slot.batch_queue_wait_samples.store(0, std::memory_order_relaxed);
+        slot.batch_processing_ns.store(0, std::memory_order_relaxed);
+        slot.batch_processing_samples.store(0, std::memory_order_relaxed);
+
+        slot.leaf_splits.store(0, std::memory_order_relaxed);
+        slot.internal_splits.store(0, std::memory_order_relaxed);
+        slot.root_splits.store(0, std::memory_order_relaxed);
         slot.mcs_acquisitions.store(0, std::memory_order_relaxed);
+        slot.mcs_wait_ns.store(0, std::memory_order_relaxed);
+        slot.mcs_wait_samples.store(0, std::memory_order_relaxed);
         slot.rw_shared_acquisitions.store(0, std::memory_order_relaxed);
         slot.rw_exclusive_acquisitions.store(0, std::memory_order_relaxed);
         slot.lock_wait_ns.store(0, std::memory_order_relaxed);
