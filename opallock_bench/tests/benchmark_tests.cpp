@@ -337,6 +337,8 @@ void test_sequential_reference_equivalence_and_suite_csv() {
     BENCH_CHECK(res2.all_passed);
     BENCH_CHECK(res2.raw_csv_path != res.raw_csv_path);
     BENCH_CHECK(std::filesystem::exists(res.raw_csv_path));  // Previous file preserved!
+    BENCH_CHECK(std::filesystem::exists(res2.timeseries_csv_path));
+    BENCH_CHECK(!res2.records.empty() && !res2.records[0].timeseries.empty());
 
     std::filesystem::remove_all(tmp_dir, ec);
 }

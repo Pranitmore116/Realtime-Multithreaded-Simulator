@@ -114,6 +114,7 @@ private:
 }
 
 struct alignas(64) WorkerOutcome {
+    std::atomic<std::uint64_t> live_ops{0};
     std::uint64_t completed_ops{0};
     std::uint64_t error_count{0};
     std::uint64_t insert_count{0};
@@ -394,8 +395,12 @@ BenchmarkRunRecord run_single_benchmark(
                 }
                 ++out.completed_ops;
                 ++op_i;
+                if ((op_i & 255ULL) == 0ULL) {
+                    out.live_ops.store(op_i, std::memory_order_relaxed);
+                }
             }
 
+            out.live_ops.store(op_i, std::memory_order_relaxed);
             finished_workers.fetch_add(1, std::memory_order_release);
             barrier.arrive_and_wait();
         });
@@ -418,10 +423,58 @@ BenchmarkRunRecord run_single_benchmark(
     if (total_budget == 0) {
         const auto total_dur = std::chrono::duration<double>(opts.measurement_seconds);
         if (workload_id == BenchmarkWorkloadId::PhaseShift) {
-            const auto phase1_dur = std::chrono::duration<double>(opts.measurement_seconds * opts.phase_switch_fraction);
-            std::this_thread::sleep_until(measure_t0 + phase1_dur);
-            in_phase_two.store(true, std::memory_order_release);
-            std::this_thread::sleep_until(measure_t0 + total_dur);
+            const auto end_time = measure_t0 + total_dur;
+            const auto switch_time = measure_t0 + std::chrono::duration<double>(
+                opts.measurement_seconds * opts.phase_switch_fraction
+            );
+            const double sample_step_sec = std::clamp(opts.measurement_seconds / 20.0, 0.02, 0.50);
+            const auto sample_step = std::chrono::duration<double>(sample_step_sec);
+
+            auto prev_tick = measure_t0;
+            std::uint64_t prev_total_ops = 0;
+
+            auto record_sample = [&](std::chrono::steady_clock::time_point now_tp, bool phase_two) {
+                std::uint64_t cum_ops = 0;
+                for (const auto& w : worker_outcomes) {
+                    cum_ops += w.live_ops.load(std::memory_order_relaxed);
+                }
+                const double dt = std::max(1e-6, std::chrono::duration<double>(now_tp - prev_tick).count());
+                const std::uint64_t d_ops = cum_ops >= prev_total_ops ? (cum_ops - prev_total_ops) : 0ULL;
+                const double tput = static_cast<double>(d_ops) / dt;
+                const double elapsed_s = std::chrono::duration<double>(now_tp - measure_t0).count();
+                const auto pol = tree.adaptive_policy();
+                rec.timeseries.push_back(PhaseTimeseriesPoint{
+                    .elapsed_seconds = elapsed_s,
+                    .interval_throughput_ops_sec = tput,
+                    .interval_throughput_mops = tput / 1'000'000.0,
+                    .cumulative_operations = cum_ops,
+                    .phase_label = phase_two ? "phase_2_write_heavy" : "phase_1_read_heavy",
+                    .adaptive_state = (effective_mode == LockMode::AdaptiveExtension)
+                        ? std::string(to_string(pol.state))
+                        : "DISABLED",
+                });
+                prev_tick = now_tp;
+                prev_total_ops = cum_ops;
+            };
+
+            auto next_tick = measure_t0 + sample_step;
+            while (next_tick < end_time) {
+                const auto wake = std::min(next_tick, in_phase_two.load(std::memory_order_relaxed) ? end_time : switch_time);
+                std::this_thread::sleep_until(wake);
+                const auto now_tp = std::chrono::steady_clock::now();
+                if (!in_phase_two.load(std::memory_order_relaxed) && now_tp >= switch_time) {
+                    in_phase_two.store(true, std::memory_order_release);
+                }
+                if (now_tp >= next_tick) {
+                    record_sample(now_tp, in_phase_two.load(std::memory_order_relaxed));
+                    next_tick += sample_step;
+                }
+            }
+            std::this_thread::sleep_until(end_time);
+            if (!in_phase_two.load(std::memory_order_relaxed)) {
+                in_phase_two.store(true, std::memory_order_release);
+            }
+            record_sample(std::chrono::steady_clock::now(), true);
         } else {
             std::this_thread::sleep_until(measure_t0 + total_dur);
         }
@@ -582,6 +635,7 @@ SuiteExecutionResult execute_benchmark_suite(const BenchmarkSuiteOptions& opts) 
     suite.summary_csv_path = opts.output_dir / "summary" / (suite.run_id + "_summary.csv");
     suite.config_snapshot_path = opts.output_dir / "configs" / (suite.run_id + "_config.yaml");
     suite.transitions_csv_path = opts.output_dir / "logs" / (suite.run_id + "_adaptive_transitions.csv");
+    suite.timeseries_csv_path = opts.output_dir / "logs" / (suite.run_id + "_timeseries.csv");
     suite.failures_log_path = opts.output_dir / "logs" / (suite.run_id + "_failures.log");
 
     const EnvironmentMetadata env_meta = collect_environment_metadata();
@@ -630,6 +684,11 @@ SuiteExecutionResult execute_benchmark_suite(const BenchmarkSuiteOptions& opts) 
     std::ofstream trans_out(suite.transitions_csv_path);
     trans_out << "run_id,lock_mode,workload,thread_count,repetition,from_state,to_state,timestamp_ns,trigger_reason\n";
 
+    std::ofstream ts_out(suite.timeseries_csv_path);
+    ts_out << "run_id,lock_mode,workload,thread_count,repetition,elapsed_seconds,"
+              "interval_throughput_ops_sec,interval_throughput_mops,cumulative_operations,"
+              "phase_label,adaptive_state\n";
+
     std::ofstream summary_out(suite.summary_csv_path);
     summary_out << "run_id,is_smoke_test,lock_mode,adaptive_enabled,workload,distribution,zipf_theta,"
                    "thread_count,dataset_size,valid_repetitions,failed_repetitions,"
@@ -672,6 +731,22 @@ SuiteExecutionResult execute_benchmark_suite(const BenchmarkSuiteOptions& opts) 
                                   << csv_escape(ev.trigger_reason) << '\n';
                     }
                     trans_out.flush();
+
+                    for (const auto& pt : rec.timeseries) {
+                        ts_out << std::fixed << std::setprecision(4)
+                               << rec.run_id << ','
+                               << to_string(rec.lock_mode) << ','
+                               << to_string(rec.workload) << ','
+                               << rec.thread_count << ','
+                               << rec.repetition_index << ','
+                               << pt.elapsed_seconds << ','
+                               << pt.interval_throughput_ops_sec << ','
+                               << pt.interval_throughput_mops << ','
+                               << pt.cumulative_operations << ','
+                               << csv_escape(pt.phase_label) << ','
+                               << csv_escape(pt.adaptive_state) << '\n';
+                    }
+                    ts_out.flush();
 
                     if (!rec.ok) {
                         any_failure = true;

@@ -55,6 +55,16 @@ struct BenchmarkSuiteOptions {
     [[nodiscard]] bool validate(std::string* error_out = nullptr) const;
 };
 
+/// Recorded time-series sample during PhaseShift benchmark execution.
+struct PhaseTimeseriesPoint {
+    double elapsed_seconds{0.0};
+    double interval_throughput_ops_sec{0.0};
+    double interval_throughput_mops{0.0};
+    std::uint64_t cumulative_operations{0};
+    std::string phase_label;
+    std::string adaptive_state;
+};
+
 /// Single completed (or explicitly failed) repetition run record.
 struct BenchmarkRunRecord {
     std::string run_id;
@@ -85,6 +95,7 @@ struct BenchmarkRunRecord {
     LatencyStats latency{};
     IndexMetricsSnapshot metrics{};
     std::vector<AdaptiveTransitionEvent> adaptive_transitions;
+    std::vector<PhaseTimeseriesPoint> timeseries;
     EnvironmentMetadata environment{};
 };
 
@@ -114,6 +125,7 @@ struct SuiteExecutionResult {
     std::filesystem::path summary_csv_path;
     std::filesystem::path config_snapshot_path;
     std::filesystem::path transitions_csv_path;
+    std::filesystem::path timeseries_csv_path;
     std::filesystem::path failures_log_path;
     std::vector<BenchmarkRunRecord> records;
 };
