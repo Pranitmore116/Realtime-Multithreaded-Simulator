@@ -139,10 +139,13 @@ LockProvenance provenance_of(LockMode mode) noexcept {
 }
 
 std::optional<LockMode> parse_lock_mode(std::string_view text) noexcept {
-    constexpr std::array<std::pair<std::string_view, LockMode>, 5> kModes{{
+    constexpr std::array<std::pair<std::string_view, LockMode>, 8> kModes{{
         {"pessimistic_rw", LockMode::PessimisticRW},
+        {"rw_lock", LockMode::PessimisticRW},
         {"optimistic_version", LockMode::OptimisticVersion},
+        {"optimistic_versioned", LockMode::OptimisticVersion},
         {"mcs_exclusive", LockMode::McsExclusive},
+        {"mcs_lock", LockMode::McsExclusive},
         {"opal_hybrid", LockMode::OpalHybrid},
         {"adaptive_extension", LockMode::AdaptiveExtension},
     }};

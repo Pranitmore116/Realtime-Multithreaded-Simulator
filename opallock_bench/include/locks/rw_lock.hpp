@@ -2,45 +2,29 @@
 
 #include "locks/index_lock.hpp"
 
-#include <stdexcept>
+#include <mutex>
+#include <shared_mutex>
 
 namespace opallock {
 
-/// Conventional pessimistic reader-writer lock baseline.
+/// Conventional pessimistic reader-writer lock baseline backed by std::shared_mutex.
 ///
-/// Phase 1 Status: Interface stub only. Synchronization mechanics will be
-/// implemented in Phase 2. Attempting to construct a guard in Phase 1 throws
-/// std::logic_error rather than silently succeeding without mutual exclusion.
+/// SharedGuard permits concurrent readers while ExclusiveGuard enforces strict
+/// single-writer mutual exclusion over the protected index partition.
 class RwLock {
 public:
     class SharedGuard {
     public:
-        explicit SharedGuard(const RwLock& lock) : lock_(&lock) {
-            if (!lock_->is_implemented()) {
-                throw std::logic_error("RwLock::SharedGuard is not implemented in Phase 1 foundation");
-            }
-            // TODO(Phase 2): Acquire shared reader ownership on lock_.
-            owns_lock_ = true;
-        }
-
-        ~SharedGuard() {
-            if (owns_lock_ && lock_ != nullptr) {
-                unlock();
-            }
-        }
+        explicit SharedGuard(const RwLock& lock);
+        SharedGuard(const RwLock& lock, std::try_to_lock_t) noexcept;
+        ~SharedGuard();
 
         SharedGuard(const SharedGuard&) = delete;
         SharedGuard& operator=(const SharedGuard&) = delete;
         SharedGuard(SharedGuard&&) = delete;
         SharedGuard& operator=(SharedGuard&&) = delete;
 
-        void unlock() noexcept {
-            if (owns_lock_ && lock_ != nullptr) {
-                // TODO(Phase 2): Release shared reader ownership on lock_.
-                owns_lock_ = false;
-            }
-        }
-
+        void unlock() noexcept;
         [[nodiscard]] bool owns_lock() const noexcept { return owns_lock_; }
 
     private:
@@ -50,32 +34,16 @@ public:
 
     class ExclusiveGuard {
     public:
-        explicit ExclusiveGuard(RwLock& lock) : lock_(&lock) {
-            if (!lock_->is_implemented()) {
-                throw std::logic_error("RwLock::ExclusiveGuard is not implemented in Phase 1 foundation");
-            }
-            // TODO(Phase 2): Acquire exclusive writer ownership on lock_.
-            owns_lock_ = true;
-        }
-
-        ~ExclusiveGuard() {
-            if (owns_lock_ && lock_ != nullptr) {
-                unlock();
-            }
-        }
+        explicit ExclusiveGuard(RwLock& lock);
+        ExclusiveGuard(RwLock& lock, std::try_to_lock_t) noexcept;
+        ~ExclusiveGuard();
 
         ExclusiveGuard(const ExclusiveGuard&) = delete;
         ExclusiveGuard& operator=(const ExclusiveGuard&) = delete;
         ExclusiveGuard(ExclusiveGuard&&) = delete;
         ExclusiveGuard& operator=(ExclusiveGuard&&) = delete;
 
-        void unlock() noexcept {
-            if (owns_lock_ && lock_ != nullptr) {
-                // TODO(Phase 2): Release exclusive writer ownership on lock_.
-                owns_lock_ = false;
-            }
-        }
-
+        void unlock() noexcept;
         [[nodiscard]] bool owns_lock() const noexcept { return owns_lock_; }
 
     private:
@@ -103,16 +71,16 @@ public:
             .supports_optimistic_reads = false,
             .supports_batched_updates = false,
             .uses_mcs_smo_queue = false,
-            .status = ImplementationStatus::StubOnly,
+            .status = ImplementationStatus::Implemented,
         };
     }
 
     [[nodiscard]] bool is_implemented() const noexcept {
-        return false;
+        return true;
     }
 
 private:
-    // TODO(Phase 2): Add reader count / writer-pending atomic state or shared latch.
+    mutable std::shared_mutex mutex_{};
 };
 
 static_assert(SharedExclusiveLockable<RwLock>);
