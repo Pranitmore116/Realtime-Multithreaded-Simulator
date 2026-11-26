@@ -1,11 +1,11 @@
 # OpalLock-Bench
 
-**Operation-Aware Hybrid Synchronization Benchmark for Concurrent In-Memory Indexes (Phase 2 — Concurrent B+ Tree & Synchronization Baselines)**
+**Operation-Aware Hybrid Synchronization Benchmark for Concurrent In-Memory Indexes (Phase 3 — OPAL-Inspired Hybrid Synchronization & Adaptive Extension)**
 
 Inspired by *"Opal: Operation-Aware Hybrid Locking for Modern In-Memory Indexes"* (VLDB 2026, RS3Lab).
 
 > [!IMPORTANT]
-> **Phase 2 Status:** The partitioned concurrent B+ Tree (`PartitionedBPlusTree`) and three independent synchronization baselines (`RwLock`, `VersionedLock`, `McsLock`), plus per-thread telemetry and correctness/stress tests, are now implemented. The OPAL-inspired hybrid lock (`OpalHybridLock`), YCSB/phase-shift benchmark harness, and result plotting remain scheduled for **Phases 3–5**. No benchmark performance numbers or CSV results exist yet.
+> **Phase 3 Status:** The partitioned concurrent B+ Tree (`PartitionedBPlusTree`), three synchronization baselines (`RwLock`, `VersionedLock`, `McsLock`), the **OPAL-inspired hybrid lock** (`OpalHybridLock` + `UpdateBatcher`), and the **original `AdaptivePhaseController` extension** are implemented with dedicated correctness/linearizability test suites. YCSB / dynamic phase-shift benchmark execution and plotting remain scheduled for **Phases 4–5**. No benchmark performance numbers or CSV results exist yet.
 
 ---
 
@@ -14,23 +14,24 @@ Inspired by *"Opal: Operation-Aware Hybrid Locking for Modern In-Memory Indexes"
 Concurrent in-memory ordered indexes (such as B+ Trees) experience fundamentally different contention patterns depending on workload operation mixes and key skew:
 
 - **Conventional Pessimistic Reader-Writer Locks (`RwLock`, `std::shared_mutex`)** permit concurrent reads via shared locks, but shared reader reference-count updates mutate a shared lock word on every read, causing cache-line bouncing on multi-core CPUs under read-heavy workloads.
-- **Optimistic Version-Based Locks (`VersionedLock`)** eliminate shared-memory writes on the fast read path using version validation (`try_begin_read` / `validate_read`), yielding high read scalability under low write contention. However, concurrent updates or structural changes trigger validation retries and fallback reads, while writers still contend exclusively.
-- **Queue-Based Exclusive Locks (`McsLock`)** (Mellor-Crummey & Scott) provide FIFO fairness and cache-local spinning on caller-owned `McsQNode` structures under heavy exclusive contention, eliminating global coherence storms, at the cost of disallowing concurrent readers.
+- **Optimistic Version-Based Locks (`VersionedLock`)** eliminate shared-memory writes on the fast read path using version validation (`try_begin_read` / `validate_read`), yielding high read scalability under low write contention, while retrying or falling back under concurrent writes.
+- **Queue-Based Exclusive Locks (`McsLock`)** (Mellor-Crummey & Scott) provide FIFO fairness and cache-local spinning on caller-owned `McsQNode` structures under heavy exclusive contention, at the cost of disallowing concurrent readers.
 
-To investigate these trade-offs rigorously, **OpalLock-Bench** distinguishes three synchronization provenance categories:
+To address these trade-offs without forcing every operation through one uniform synchronization mechanism, **OpalLock-Bench** strictly distinguishes three provenance categories:
 
 1. **Conventional Baseline Implementations (Implemented in Phase 2)**
    - `PessimisticRW` (`RwLock`): `std::shared_mutex`-backed shared/exclusive partition locking.
-   - `OptimisticVersion` (`VersionedLock`): Atomic even/odd version-counter locking over `std::atomic` node payloads with bounded validation retries (`optimistic_max_retries`) and `std::shared_mutex` fallback (`FallbackReadGuard`), avoiding C++20 seqlock undefined behavior.
-   - `McsExclusive` (`McsLock`): Genuine Mellor-Crummey & Scott FIFO queue spinlock with atomic tail exchange and local per-node spinning (exclusive access; no shared-read concurrency claimed).
-2. **OPAL-Inspired Mechanisms (`OpalHybridLock`, Reserved for Phase 3)**
-   - **Read-only lookups (`GET`, `RANGE_SCAN`)**: Optimistic version-based validation with zero shared-memory writes.
-   - **Ordinary non-structural updates (`UPDATE`, non-splitting `INSERT`)**: Lightweight function-pointer-based update batching (`UpdateBatchTask`).
-   - **Structural Modification Operations (`SMO` — splits, merges, rebalances)**: Traditional MCS queue-based exclusive locking (`SmoGuard` + `McsQNode`) coupled with version fencing.
-3. **Original Project Extensions (`AdaptiveExtension`, Reserved for Later Phases)**
-   - Any adaptive controller introduced in later phases for dynamic phase-shift workloads is an **original extension of OpalLock-Bench** and is strictly separated from the core OPAL-inspired mechanisms.
+   - `OptimisticVersion` (`VersionedLock`): Atomic even/odd version-counter locking over `std::atomic` node payloads with bounded validation retries and `std::shared_mutex` fallback (`FallbackReadGuard`).
+   - `McsExclusive` (`McsLock`): Mellor-Crummey & Scott FIFO queue spinlock with atomic tail exchange and local spinning.
+2. **OPAL-Inspired Operation-Aware Hybrid Design (`OpalHybridLock`, Implemented in Phase 3)**
+   - **Mechanism A — Optimistic Version-Based Reads (`GET`, `RANGE_SCAN`):** Zero-write optimistic version validation over `std::atomic` node fields with bounded retries and `FallbackReadGuard`.
+   - **Mechanism B — Lightweight Function-Pointer Update Batching (`UPDATE`):** Bounded lock-free MPSC `UpdateBatcher` ring (`try_enqueue`, `UpdateBatchTask::apply_fn`) combined by a single elected combiner that raises `version_` odd once per batch, applies function pointers in strict FIFO order, publishes the even `version_` before waking waiters (atomic batch visibility), and supports bounded backpressure + safe shutdown.
+   - **Mechanism C — MCS Queue Locking for SMOs (`INSERT` overflows):** Non-splitting `INSERT`s use a lightweight `NonSmoWriteGuard` without touching the MCS queue; only leaf overflows (`count >= leaf_capacity`) escalate to `SmoGuard` (`McsLock`) for FIFO structural modification coordination (`leaf_splits`, `internal_splits`, `root_splits`).
+3. **Original Project Extension (`AdaptivePhaseController`, Implemented in Phase 3)**
+   - Toggleable via `LockMode::AdaptiveExtension` or `AdaptiveControllerConfig::enabled` (disabled by default for `LockMode::OpalHybrid`).
+   - Monitors optimistic abort rate, write ratio, batch queue depth, average batch size, SMO frequency, and lock wait time to shift between `LowContention`, `ModerateContention`, and `HighContention` policies using hysteresis bands and cooldown timers — **without altering mutual exclusion or consistency invariants**.
 
-> We do **not** claim reproduction of the VLDB 2026 Opal paper in Phase 2; `OpalHybridLock` remains `StubOnly` until Phase 3.
+> **Research Integrity Note:** `OpalHybridLock` implements an OPAL-inspired architecture adapted to our partitioned C++20 B+ Tree (data-race-free `std::atomic` node payloads + partition-scoped coordination) rather than claiming byte-for-byte reproduction of the original VLDB 2026 RS3Lab codebase.
 
 ---
 
@@ -48,45 +49,36 @@ OpalLock-Bench remains completely isolated from the root Python/Tkinter educatio
 +-----------------------------------------------------------------------+
 |                     opallock_bench/ (C++20 Research Engine)           |
 +-----------------------------------------------------------------------+
-|  CLI, YAML Spec & Telemetry                                           |
+|  CLI, YAML Spec, Telemetry & Original Adaptive Extension              |
 |  src/main.cpp <-- config/experiments.yaml (workload_config.cpp)       |
-|  include/metrics/benchmark_metrics.hpp (PerThreadMetricsRegistry)     |
+|  PerThreadMetricsRegistry  <--  AdaptivePhaseController (Optional)    |
 +-----------------------------------------------------------------------+
           |
           v
 +-----------------------------------------------------------------------+
 |  Partitioned Concurrent B+ Tree (include/index/bplus_tree.hpp/.cpp)   |
-|  Deterministic Range Partitioning: partition_for_key(k) monotonic     |
-|  Cross-partition RANGE_SCAN & bulk_load: ascending partition order    |
-|  Stable per-partition node arena + stack-local split path             |
+|  Range Partitioning + Ascending Partition Lock Order (Deadlock-Free)  |
 +-----------------------------------------------------------------------+
           |
-          v
-+-----------------------------------------------------------------------+
-|  Synchronization Layer (include/locks/, src/locks/)                   |
-|  [Phase 2 Implemented Baselines]                                      |
-|   - RwLock           : std::shared_mutex SharedGuard / ExclusiveGuard |
-|   - VersionedLock    : atomic version + atomic node payloads +        |
-|                        retry limit + shared_mutex FallbackReadGuard   |
-|   - McsLock          : tail_ exchange + local McsQNode spinning       |
-|  [Phase 3 Target — Currently StubOnly]                                |
-|   - OpalHybridLock   : optimistic read + fp update batch + MCS SMO    |
-+-----------------------------------------------------------------------+
+          +--> Baselines: RwLock | VersionedLock | McsLock
           |
-          v
-+-----------------------------------------------------------------------+
-|  Correctness Suites & Future Analysis (Phases 2 / 4-5)                |
-|  tests/: foundation_tests | bptree_tests | sync_tests |               |
-|          concurrent_index_tests                                       |
-|  Phases 4-5: YCSB sweep --> results/*.csv --> plot_results.py         |
-+-----------------------------------------------------------------------+
+          `--> OPAL-Inspired Hybrid (OpalHybridLock):
+               [Path A: GET / RANGE_SCAN] -> Optimistic Version + Fallback
+               [Path B: UPDATE]           -> Lock-Free UpdateBatcher Ring
+                                             -> Combiner -> data_gate_
+               [Path C: INSERT]
+                  |-- fits in leaf  ----> NonSmoWriteGuard (data_gate_)
+                  `-- leaf full     ----> SmoGuard (smo_mcs_lock_ -> data_gate_)
 ```
 
-### Node Layout, Partitioning, and Memory Safety Decisions
+### Synchronization & Linearization Guarantees
 
-- **Node Layout:** `LeafNode` and `InternalNode` derive from `NodeBase` (`const bool is_leaf`, `std::atomic<std::uint32_t> count`) and allocate separate contiguous arrays (`keys`, `values` / `children`) sized `(capacity + 1)` (and `internal_capacity + 2` for children) once at node construction. Separating `keys` from `values` keeps binary-search key comparisons cache-dense, while sizing `(capacity + 1)` allows insert-before-split without temporary overflow buffers.
-- **Range Partitioning & Deadlock Freedom:** Keys map monotonically via `partition_for_key(k) = min(k / partition_span, partition_count - 1)`. Single-key ops (`GET`, `UPDATE`, `INSERT`) lock a single partition; cross-partition `RANGE_SCAN` and `bulk_load` acquire partition locks in strictly ascending partition order (`0 -> 1 -> ... -> P-1`).
-- **Data-Race-Free Optimistic Reads & Conservative Node Ownership:** All node fields accessed during optimistic traversal are `std::atomic` (`memory_order_acquire`/`release`), fenced by `VersionedLock`. Each partition retains node `std::unique_ptr`s in its internal arena until tree teardown or `bulk_load` replacement, preventing use-after-free without premature lock-free memory reclamation complexity.
+- **Deadlock-Free Lock Hierarchy:** `smo_mcs_lock_` -> `data_gate_` (unique); `combiner_active_` -> `data_gate_` (unique); `data_gate_` is always a leaf in the lock order. Cross-partition scans/bulk-loads lock partitions in strictly ascending index order (`0 -> 1 -> ... -> P-1`).
+- **Linearization Points:**
+  - `GET`: Atomic version validation window `[try_begin_read, validate_read]` (or `FallbackReadGuard`).
+  - `UPDATE`: Combiner's atomic commit epoch (`version_` odd -> apply batch -> `version_` even) before `submit_update_and_wait` wakes callers.
+  - `INSERT`: `NonSmoWriteGuard` (when fitting in leaf) or `SmoGuard` (when splitting), committed before `version_` transitions back to even.
+  - `RANGE_SCAN`: Point-in-time snapshot across all touched partitions (re-validating all touched tokens or falling back to ascending shared `FallbackReadGuard`s).
 
 ---
 
@@ -98,7 +90,7 @@ OpalLock-Bench remains completely isolated from the root Python/Tkinter educatio
 |---|---|
 | **Initial Index Size** | `1,000,000` integer keys (`key_space_size = 2,000,000`) |
 | **Thread Counts** | `1, 2, 4, 8, 16` |
-| **Lock Modes** | `pessimistic_rw`, `optimistic_version`, `mcs_exclusive`, `opal_hybrid` |
+| **Lock Modes** | `pessimistic_rw`, `optimistic_version`, `mcs_exclusive`, `opal_hybrid` (+ `adaptive_extension`) |
 | **Key Distributions** | `uniform`, `zipfian` (`theta = 0.99`) |
 | **YCSB-A / B / E** | `50/50` GET/UPDATE; `95/5` GET/UPDATE; `95/5` RANGE_SCAN (`10–50`) / INSERT |
 | **Dynamic Phase-Shift** | 3-phase sequence (`YCSB-B Zipfian` -> `YCSB-A Zipfian` -> `YCSB-E Uniform`) |
@@ -110,7 +102,7 @@ OpalLock-Bench remains completely isolated from the root Python/Tkinter educatio
 - **Processor:** `Intel64 Family 6 Model 126 Stepping 5, GenuineIntel` (`2` physical cores, `4` logical processors)
 - **System Memory:** `7.77 GiB` RAM
 - **Python Runtime:** Python `3.10.11` (`psutil 7.2.1`; `PyYAML` and `matplotlib` not installed)
-- **C++20 / CMake Toolchain Status:** Not installed locally on Windows or inside WSL2 `Ubuntu` during Phases 1–2.
+- **C++20 / CMake Toolchain Status:** Not installed locally on Windows or inside WSL2 `Ubuntu` during Phases 1–3.
 
 ---
 
@@ -118,21 +110,15 @@ OpalLock-Bench remains completely isolated from the root Python/Tkinter educatio
 
 > **Status: PENDING (Phases 4–5).**
 >
-> Phase 2 implements the partitioned concurrent B+ Tree, synchronization baselines, and correctness/stress tests, **not** YCSB performance sweeps. Per project rules, **zero synthetic, simulated, or hardcoded benchmark numbers or plots are included**. Once Phases 4–5 are completed, [`analysis/plot_results.py`](analysis/plot_results.py) will generate:
+> Phase 3 implements OPAL-inspired hybrid synchronization, `AdaptivePhaseController`, and correctness/linearizability verification, **not** YCSB performance sweeps. Per project rules, **zero synthetic, simulated, or hardcoded benchmark numbers or plots are included**. Once Phases 4–5 are completed, [`analysis/plot_results.py`](analysis/plot_results.py) will generate:
 >
-> 1. **Figure 1 (Pending):** Throughput (`ops/sec`) vs. thread count (`1, 2, 4, 8, 16`).
-> 2. **Figure 2 (Pending):** Tail latency (`p50`, `p95`, `p99`) under Uniform vs. Zipfian (`theta = 0.99`).
-> 3. **Figure 3 (Pending):** Dynamic phase-shift throughput and contention dynamics over time.
+> 1. **Figure 1 (Pending):** Throughput (`ops/sec`) vs. thread count (`1, 2, 4, 8, 16`) comparing baselines, OPAL-inspired hybrid, and adaptive extension.
+> 2. **Figure 2 (Pending):** Tail latency (`p50`, `p95`, `p99`) under Uniform vs. Zipfian (`theta = 0.99`) contention.
+> 3. **Figure 3 (Pending):** Dynamic phase-shift throughput and adaptive controller state transitions over time.
 
 ---
 
 ## 5. One-Command Reproduction Steps
-
-### Prerequisites
-
-- **C++20 Compiler:** GCC 11+, Clang 14+, or MSVC 19.29+ (Visual Studio 2022)
-- **CMake:** `>= 3.20` (with `ctest`)
-- **Python:** `3.10+` (`matplotlib` needed in Phase 5)
 
 ### Linux / WSL One-Command Entrypoint & Sanitizer Builds
 
@@ -142,13 +128,10 @@ chmod +x scripts/run_all.sh
 ./scripts/run_all.sh
 ```
 
-Sanitizer verification on Linux / WSL (GCC or Clang):
+Sanitizer verification on Linux / WSL (GCC 11+ or Clang 14+):
 
 ```bash
-# AddressSanitizer + UndefinedBehaviorSanitizer
 OPALLOCK_BUILD_DIR=build-asan OPALLOCK_BUILD_TYPE=RelWithDebInfo OPALLOCK_ENABLE_ASAN=ON ./scripts/run_all.sh
-
-# ThreadSanitizer
 OPALLOCK_BUILD_DIR=build-tsan OPALLOCK_BUILD_TYPE=RelWithDebInfo OPALLOCK_ENABLE_TSAN=ON ./scripts/run_all.sh
 ```
 
@@ -163,14 +146,12 @@ ctest --test-dir build -C Release --output-on-failure
 python analysis\plot_results.py --check
 ```
 
-*(MSVC also supports `-DOPALLOCK_ENABLE_ASAN=ON` on x64; ThreadSanitizer and UBSan require GCC or Clang on Linux/WSL.)*
-
 ---
 
 ## 6. Limitations & Threats to Validity
 
-1. **Unverified Local Build & Sanitizers:** Neither `cmake` nor a C++20 compiler (`g++`, `clang++`, `cl`) is installed on this host or WSL2 `Ubuntu`; compilation, CTest execution (`opallock_foundation_tests`, `opallock_bptree_tests`, `opallock_sync_tests`, `opallock_concurrent_index_tests`), and ASan/UBSan/TSan runs remain to be executed in an environment with a C++20 toolchain.
-2. **Partition-Level Synchronization Granularity:** Phase 2 synchronizes at partition granularity (`partition_count` independent subtrees) rather than per-node lock coupling; Phase 3 will introduce finer operation-aware `OpalHybridLock` mechanisms.
-3. **Conservative Node Reclamation:** Nodes allocated inside each partition's arena are retained until `PartitionedBPlusTree` destruction or `bulk_load()` replacement (safe because `DELETE` is not part of the Phase 2–4 workload set; epoch-based reclamation would be required before supporting arbitrary node deletion).
-4. **Hardware Concurrency Ceiling:** Local development machine has `2` physical / `4` logical cores; scaling runs at `8` and `16` threads will oversubscribe unless run on higher-core hardware.
-5. **OPAL Hybrid & YCSB Harness Deferred:** `OpalHybridLock` remains `StubOnly` until Phase 3, and timed YCSB/phase-shift CSV generation belongs to Phase 4.
+1. **Unverified Local Compilation & Sanitizers:** Neither `cmake` nor a C++20 compiler (`g++`, `clang++`, `cl`) is installed on this host or WSL2 `Ubuntu`; compilation, CTest execution (`opallock_foundation_tests`, `opallock_bptree_tests`, `opallock_sync_tests`, `opallock_concurrent_index_tests`, `opallock_hybrid_sync_tests`), and ASan/UBSan/TSan runs must be verified in a C++20 environment.
+2. **Partition-Level vs. Per-Node Hybrid Latches:** `OpalHybridLock` coordinates per range partition (`partition_count` partitions) rather than per B+ Tree leaf node, trading per-leaf latch granularity for clean partition arena safety and zero parent pointers.
+3. **Conservative Arena Reclamation:** Nodes are freed on `bulk_load()` replacement or `PartitionedBPlusTree` destruction; epoch-based reclamation is not yet needed because `DELETE` is absent from the YCSB-A/B/E/phase-shift scope.
+4. **Hardware Concurrency Ceiling:** Local development host has `2` physical / `4` logical cores; multi-core scaling at `8` and `16` threads will oversubscribe unless run on ≥16-core hardware.
+5. **YCSB Harness & Plotting Pending:** Timed workload generation, Zipfian generators, CSV output logging, and plot rendering are deferred to Phases 4–5.

@@ -1,6 +1,7 @@
 #include "common/types.hpp"
 #include "index/bplus_tree.hpp"
 #include "index/concurrent_index.hpp"
+#include "locks/adaptive_controller.hpp"
 #include "locks/index_lock.hpp"
 #include "locks/mcs_lock.hpp"
 #include "locks/opal_hybrid_lock.hpp"
@@ -76,6 +77,7 @@ void test_common_type_definitions() {
     OPALLOCK_CHECK(parse_lock_mode("RW_LOCK") == LockMode::PessimisticRW);
     OPALLOCK_CHECK(parse_lock_mode("OPTIMISTIC_VERSIONED") == LockMode::OptimisticVersion);
     OPALLOCK_CHECK(parse_lock_mode("MCS_LOCK") == LockMode::McsExclusive);
+    OPALLOCK_CHECK(parse_lock_mode("adaptive_extension") == LockMode::AdaptiveExtension);
     OPALLOCK_CHECK(parse_distribution("zipfian") == DistributionType::Zipfian);
     OPALLOCK_CHECK(!parse_lock_mode("nonexistent_lock").has_value());
 }
@@ -121,14 +123,15 @@ void test_workload_configuration_validity() {
     OPALLOCK_CHECK(!bad_exp.is_valid(&err));
 }
 
-void test_index_interface_and_phase2_status() {
+void test_index_interface_and_phase3_status() {
     using namespace opallock;
 
-    // Phase 2 implemented baselines: PessimisticRW, OptimisticVersion, McsExclusive.
     for (const LockMode mode : {
              LockMode::PessimisticRW,
              LockMode::OptimisticVersion,
              LockMode::McsExclusive,
+             LockMode::OpalHybrid,
+             LockMode::AdaptiveExtension,
          }) {
         std::unique_ptr<IConcurrentIndex> index = std::make_unique<PartitionedBPlusTree>(
             PartitionedBPlusTreeConfig{
@@ -143,29 +146,6 @@ void test_index_interface_and_phase2_status() {
         OPALLOCK_CHECK(index->implementation_status() == ImplementationStatus::Implemented);
         OPALLOCK_CHECK(index->stats().partition_count == 8);
     }
-
-    // OPAL hybrid remains intentionally stubbed until Phase 3.
-    std::unique_ptr<IConcurrentIndex> opal_index = std::make_unique<PartitionedBPlusTree>(
-        PartitionedBPlusTreeConfig{
-            .partition_count = 16,
-            .leaf_capacity = 64,
-            .internal_capacity = 64,
-            .expected_initial_keys = 1'000'000,
-            .lock_mode = LockMode::OpalHybrid,
-        }
-    );
-
-    OPALLOCK_CHECK(opal_index->lock_mode() == LockMode::OpalHybrid);
-    OPALLOCK_CHECK(opal_index->implementation_status() == ImplementationStatus::StubOnly);
-
-    Value val = 42;
-    std::vector<KeyValue> scan_out;
-    const KeyValue sample_entries[] = {{1, 10}, {2, 20}};
-    OPALLOCK_CHECK(opal_index->get(1, val) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(opal_index->update(1, 99) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(opal_index->insert(3, 30) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(opal_index->range_scan(1, 10, scan_out) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(opal_index->bulk_load(sample_entries) == IndexStatus::NotImplemented);
 
     bool threw_invalid = false;
     try {
@@ -191,7 +171,7 @@ void test_lock_interfaces_and_metrics_guards() {
     OPALLOCK_CHECK(McsLock::capabilities().status == ImplementationStatus::Implemented);
 
     OPALLOCK_CHECK(OpalHybridLock::capabilities().provenance == LockProvenance::OpalInspiredMechanism);
-    OPALLOCK_CHECK(OpalHybridLock::capabilities().status == ImplementationStatus::StubOnly);
+    OPALLOCK_CHECK(OpalHybridLock::capabilities().status == ImplementationStatus::Implemented);
     OPALLOCK_CHECK(OpalHybridLock::capabilities().supports_optimistic_reads);
     OPALLOCK_CHECK(OpalHybridLock::capabilities().supports_batched_updates);
     OPALLOCK_CHECK(OpalHybridLock::capabilities().uses_mcs_smo_queue);
@@ -205,7 +185,7 @@ void test_lock_interfaces_and_metrics_guards() {
     OPALLOCK_CHECK(rw.is_implemented());
     OPALLOCK_CHECK(ver.is_implemented());
     OPALLOCK_CHECK(mcs.is_implemented());
-    OPALLOCK_CHECK(!opal.is_implemented());
+    OPALLOCK_CHECK(opal.is_implemented());
 
     {
         RwLock::SharedGuard sg(rw);
@@ -223,32 +203,31 @@ void test_lock_interfaces_and_metrics_guards() {
         McsLock::McsGuard mg(mcs, qnode);
         OPALLOCK_CHECK(mg.owns_lock());
     }
+    {
+        const auto token = opal.try_begin_read();
+        OPALLOCK_CHECK(token.has_value() && opal.validate_read(*token));
+        OpalHybridLock::SmoGuard smo(opal, qnode);
+        OPALLOCK_CHECK(smo.owns_lock());
+        // Odd version during SMO prevents optimistic reads.
+        OPALLOCK_CHECK(!opal.try_begin_read().has_value());
+    }
 
-    // OPAL hybrid remains stubbed in Phase 2.
-    OPALLOCK_CHECK(!opal.try_begin_read().has_value());
-    OPALLOCK_CHECK(!opal.validate_read(VersionToken{0}));
-    OPALLOCK_CHECK(opal.flush_pending_updates() == 0);
-
-    auto dummy_apply = [](void*, void*) noexcept {};
+    int counter = 0;
+    auto inc_fn = [](void*, void* ctx) noexcept {
+        auto* p = static_cast<int*>(ctx);
+        ++(*p);
+    };
     const UpdateBatchTask task{
-        .apply_fn = dummy_apply,
-        .context = nullptr,
+        .apply_fn = inc_fn,
+        .context = &counter,
         .target_key = 10,
         .new_value = 20,
     };
     OPALLOCK_CHECK(task.is_well_formed());
-    OPALLOCK_CHECK(!opal.try_submit_update(task));
+    OPALLOCK_CHECK(opal.try_submit_update(task));
+    OPALLOCK_CHECK(opal.flush_pending_updates() == 1);
+    OPALLOCK_CHECK(counter == 1);
 
-    bool opal_threw = false;
-    try {
-        OpalHybridLock::SmoGuard g(opal, qnode);
-        (void)g;
-    } catch (const std::logic_error&) {
-        opal_threw = true;
-    }
-    OPALLOCK_CHECK(opal_threw);
-
-    // PerThreadMetricsRegistry aggregates per-thread slots cleanly.
     PerThreadMetricsRegistry registry;
     std::vector<std::thread> workers;
     for (int t = 0; t < 4; ++t) {
@@ -256,6 +235,7 @@ void test_lock_interfaces_and_metrics_guards() {
             auto& slot = registry.local_slot();
             AlignedThreadMetricsSlot::add_relaxed(slot.read_operations, 10);
             AlignedThreadMetricsSlot::add_relaxed(slot.write_operations, 5);
+            AlignedThreadMetricsSlot::add_relaxed(slot.updates_submitted, 2);
         });
     }
     for (auto& w : workers) {
@@ -264,8 +244,8 @@ void test_lock_interfaces_and_metrics_guards() {
     const auto snap = registry.snapshot();
     OPALLOCK_CHECK(snap.read_operations == 40);
     OPALLOCK_CHECK(snap.write_operations == 20);
+    OPALLOCK_CHECK(snap.updates_submitted == 8);
 
-    // Ensure CSV formatter refuses to emit unmeasured records.
     OPALLOCK_CHECK(!benchmark_csv_header().empty());
     const BenchmarkResult unmeasured{};
     bool csv_threw = false;
@@ -356,7 +336,7 @@ int main(int argc, char* argv[]) {
     test_cpp20_compiler_configuration();
     test_common_type_definitions();
     test_workload_configuration_validity();
-    test_index_interface_and_phase2_status();
+    test_index_interface_and_phase3_status();
     test_lock_interfaces_and_metrics_guards();
     test_config_loading(config_path);
 

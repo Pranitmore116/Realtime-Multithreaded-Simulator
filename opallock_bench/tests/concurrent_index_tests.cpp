@@ -185,6 +185,12 @@ void run_mixed_workload_stress(opallock::LockMode mode) {
         CONC_CHECK(metrics.optimistic_validations_succeeded > 0 || metrics.optimistic_fallbacks > 0);
     } else if (mode == LockMode::McsExclusive) {
         CONC_CHECK(metrics.mcs_acquisitions > 0);
+    } else if (mode == LockMode::OpalHybrid || mode == LockMode::AdaptiveExtension) {
+        CONC_CHECK(metrics.optimistic_attempts > 0);
+        CONC_CHECK(metrics.updates_submitted > 0);
+        CONC_CHECK(metrics.updates_processed > 0);
+        CONC_CHECK(metrics.batches_formed > 0);
+        CONC_CHECK(metrics.mcs_acquisitions > 0);
     }
 }
 
@@ -268,6 +274,8 @@ int main() {
     run_mixed_workload_stress(opallock::LockMode::PessimisticRW);
     run_mixed_workload_stress(opallock::LockMode::OptimisticVersion);
     run_mixed_workload_stress(opallock::LockMode::McsExclusive);
+    run_mixed_workload_stress(opallock::LockMode::OpalHybrid);
+    run_mixed_workload_stress(opallock::LockMode::AdaptiveExtension);
     test_optimistic_hot_contention_retry_and_fallback();
 
     if (g_failures == 0) {

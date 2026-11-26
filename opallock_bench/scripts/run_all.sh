@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpalLock-Bench One-Command Reproducibility Entrypoint (Phase 2)
+# OpalLock-Bench One-Command Reproducibility Entrypoint (Phase 3)
 #
-# In Phase 2, this script executes the genuinely implemented stages:
+# In Phase 3, this script executes the genuinely implemented stages:
 #   1. Configure and build the C++20 CMake project (with optional sanitizers).
-#   2. Run CTest (foundation, B+ Tree, synchronization, concurrent stress, CLI).
+#   2. Run CTest (foundation, B+ Tree, synchronization baselines, concurrent stress,
+#      hybrid synchronization + adaptive controller, CLI config validation).
 #   3. Validate config/experiments.yaml via CLI.
 #   4. Verify the analysis script in non-fabricating check mode.
 #
-# OPAL hybrid execution, YCSB benchmark sweeps, and plot generation remain
-# reserved for Phases 3-5.
+# YCSB benchmark sweeps and figure generation remain reserved for Phases 4-5.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPALLOCK_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -56,8 +56,7 @@ elif command -v python >/dev/null 2>&1; then
     python "${OPALLOCK_ROOT}/analysis/plot_results.py" --check
 fi
 
-# TODO(Phase 3): Implement OpalHybridLock (optimistic reads, fp update batching, MCS SMOs).
 # TODO(Phase 4): Execute YCSB-A, YCSB-B, YCSB-E, and dynamic phase-shift sweep -> results/*.csv
 # TODO(Phase 5): Generate throughput, tail-latency, and phase-shift figures -> figures/*.png
 
-echo "==> Phase 2 build and verification complete."
+echo "==> Phase 3 build and verification complete."

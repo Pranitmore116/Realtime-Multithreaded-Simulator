@@ -201,6 +201,8 @@ void test_large_one_million_key_bulk_load() {
              LockMode::PessimisticRW,
              LockMode::OptimisticVersion,
              LockMode::McsExclusive,
+             LockMode::OpalHybrid,
+             LockMode::AdaptiveExtension,
          }) {
         PartitionedBPlusTree tree(PartitionedBPlusTreeConfig{
             .partition_count = 16,
@@ -249,6 +251,8 @@ int main() {
     run_functional_suite_for_mode(opallock::LockMode::PessimisticRW);
     run_functional_suite_for_mode(opallock::LockMode::OptimisticVersion);
     run_functional_suite_for_mode(opallock::LockMode::McsExclusive);
+    run_functional_suite_for_mode(opallock::LockMode::OpalHybrid);
+    run_functional_suite_for_mode(opallock::LockMode::AdaptiveExtension);
     test_large_one_million_key_bulk_load();
 
     if (g_failures == 0) {
