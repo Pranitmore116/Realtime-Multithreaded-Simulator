@@ -271,15 +271,15 @@ void test_config_loading(const std::filesystem::path& config_path) {
 
     const auto& cfg = loaded.config;
     OPALLOCK_CHECK(cfg.initial_index_keys == 1'000'000);
-    OPALLOCK_CHECK(cfg.range_scan_min == 10);
-    OPALLOCK_CHECK(cfg.range_scan_max == 50);
+    OPALLOCK_CHECK(cfg.range_scan_min == 20);
+    OPALLOCK_CHECK(cfg.range_scan_max == 20);
     OPALLOCK_CHECK(cfg.warmup_seconds > 0);
     OPALLOCK_CHECK(cfg.measurement_seconds > 0);
     OPALLOCK_CHECK(cfg.repetitions >= 1);
 
     const std::vector<std::uint32_t> expected_threads{1, 2, 4, 8, 16};
     OPALLOCK_CHECK(cfg.thread_counts == expected_threads);
-    OPALLOCK_CHECK(cfg.lock_modes.size() == 4);
+    OPALLOCK_CHECK(cfg.lock_modes.size() == 5);
     OPALLOCK_CHECK(cfg.distributions.size() == 2);
     OPALLOCK_CHECK(cfg.distributions[0].type == DistributionType::Uniform);
     OPALLOCK_CHECK(cfg.distributions[1].type == DistributionType::Zipfian);
@@ -289,7 +289,7 @@ void test_config_loading(const std::filesystem::path& config_path) {
     OPALLOCK_CHECK(cfg.workloads[1].preset == WorkloadPreset::YcsbB);
     OPALLOCK_CHECK(cfg.workloads[2].preset == WorkloadPreset::YcsbE);
     OPALLOCK_CHECK(cfg.workloads[3].preset == WorkloadPreset::DynamicPhaseShift);
-    OPALLOCK_CHECK(cfg.workloads[3].phases.size() == 3);
+    OPALLOCK_CHECK(cfg.workloads[3].phases.size() == 2);
 
     const auto missing = load_experiment_config_yaml(config_path.parent_path() / "does_not_exist.yaml");
     OPALLOCK_CHECK(!missing.ok);
