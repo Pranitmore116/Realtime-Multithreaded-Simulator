@@ -1,28 +1,19 @@
 # ==============================================================================
-# OpalLock-Bench Experiment Specification (Phase 1 Foundation)
+# OpalLock-Bench Experiment Specification (Phase 4 Benchmark Harness)
 # ==============================================================================
 # NOTE: These are planned experimental parameters ONLY, not measured results.
-# Real measurements will be written to results/*.csv in Phases 4-5.
-#
-# Research Context:
-#   Inspired by "Opal: Operation-Aware Hybrid Locking for Modern In-Memory Indexes"
-#   (VLDB 2026, RS3Lab).
-#
-# Provenance Distinction:
-#   - Conventional Baselines: pessimistic_rw, optimistic_version, mcs_exclusive
-#   - OPAL-Inspired Design:   opal_hybrid (optimistic reads, fp-batched updates, MCS SMOs)
-#   - Future Extension:       adaptive_extension (planned in a later phase; not in VLDB 2026 Opal)
+# Real measurements are written to results/raw/ and results/summary/ at runtime.
 # ==============================================================================
 
 experiment_name: opallock_ycsb_baseline_vs_opal
-random_seed: 20260401
+random_seed: 42
 initial_index_keys: 1000000
-key_space_size: 2000000
-warmup_seconds: 2
-measurement_seconds: 5
-repetitions: 3
-range_scan_min: 10
-range_scan_max: 50
+key_space_size: 16000000
+warmup_seconds: 10
+measurement_seconds: 30
+repetitions: 5
+range_scan_min: 20
+range_scan_max: 20
 thread_counts: [1, 2, 4, 8, 16]
 
 lock_modes:
@@ -30,6 +21,7 @@ lock_modes:
   - optimistic_version
   - mcs_exclusive
   - opal_hybrid
+  - adaptive_extension
 
 distributions:
   - type: uniform
@@ -56,7 +48,7 @@ workloads:
 
   - name: ycsb_e
     preset: ycsb_e
-    description: Short range-scan and insert workload (95% RANGE_SCAN [10-50], 5% INSERT)
+    description: Scan-heavy custom profile (95% RANGE_SCAN len=20, 5% INSERT)
     get_pct: 0
     update_pct: 0
     insert_pct: 5
@@ -64,36 +56,27 @@ workloads:
 
   - name: dynamic_phase_shift
     preset: dynamic_phase_shift
-    description: Multi-phase workload shifting between read-mostly, update-heavy, and scan/SMO-heavy phases
-    get_pct: 48
-    update_pct: 18
-    insert_pct: 2
-    range_scan_pct: 32
+    description: Phase 1 (95/5 GET/UPDATE) -> Phase 2 (10/90 GET/UPDATE on hot-key region)
+    get_pct: 52
+    update_pct: 48
+    insert_pct: 0
+    range_scan_pct: 0
     phases:
       - name: phase_1_read_mostly
         preset: ycsb_b
         distribution: zipfian
         zipf_theta: 0.99
-        duration_seconds: 2
+        duration_seconds: 15
         get_pct: 95
         update_pct: 5
         insert_pct: 0
         range_scan_pct: 0
-      - name: phase_2_update_heavy
-        preset: ycsb_a
-        distribution: zipfian
-        zipf_theta: 0.99
-        duration_seconds: 2
-        get_pct: 50
-        update_pct: 50
-        insert_pct: 0
-        range_scan_pct: 0
-      - name: phase_3_scan_insert
-        preset: ycsb_e
+      - name: phase_2_hot_write_burst
+        preset: custom
         distribution: uniform
         zipf_theta: 0.0
-        duration_seconds: 2
-        get_pct: 0
-        update_pct: 0
-        insert_pct: 5
-        range_scan_pct: 95
+        duration_seconds: 15
+        get_pct: 10
+        update_pct: 90
+        insert_pct: 0
+        range_scan_pct: 0
