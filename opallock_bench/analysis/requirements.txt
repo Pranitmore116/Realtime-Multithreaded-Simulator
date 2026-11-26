@@ -1,0 +1,6 @@
+# Optional dependencies for full plotting and DataFrame analysis.
+# Core CSV validation (validate_results.py) and statistical summaries (statistics.py,
+# analyze_results.py) also run with Python 3.10+ standard library if these are absent.
+numpy>=1.24
+pandas>=2.0
+matplotlib>=3.7
