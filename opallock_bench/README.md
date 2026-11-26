@@ -1,177 +1,197 @@
 # OpalLock-Bench
 
-**Operation-Aware Hybrid Synchronization Benchmark for Concurrent In-Memory Indexes (Phase 4 — Benchmark Harness, YCSB Workloads & Measurement Pipeline)**
+**Operation-Aware Hybrid Synchronization Benchmark for Partitioned In-Memory Concurrent B+ Trees**
 
 Inspired by *"Opal: Operation-Aware Hybrid Locking for Modern In-Memory Indexes"* (VLDB 2026, RS3Lab).
 
 > [!IMPORTANT]
-> **Phase 4 Status:** The configurable CLI benchmark harness, YCSB-style workloads (`Workload A`, `Workload B`, custom scan-heavy `Workload E`, and `Phase-Shift`), `Uniform` / `Zipfian` / hot-key generators, sequential `std::map` correctness validator, per-thread latency/metric instrumentation, hardware metadata collector, and structured CSV logging (`results/raw/`, `results/summary/`, `results/configs/`, `results/logs/`) are implemented. Final plots and statistical analysis belong to **Phase 5**. No fabricated benchmark numbers or plots exist.
+> **Preservation Notice:** The original Python/Tkinter educational multithreading simulator in the repository root ([`../README.md`](../README.md), [`../main.py`](../main.py), [`../thread_models.py`](../thread_models.py), [`../synchronization.py`](../synchronization.py), [`../visualizer.py`](../visualizer.py)) remains completely untouched and independent. `OpalLock-Bench` is isolated exclusively inside `opallock_bench/`.
 
 ---
 
-## 1. Research Motivation & Problem Statement
+## 1. Research Motivation
 
-Concurrent in-memory ordered indexes (such as B+ Trees) experience fundamentally different contention patterns across read-heavy, update-heavy, scan-heavy, and dynamic phase-shift workloads:
+Concurrent in-memory ordered indexes experience divergent contention bottlenecks across read-mostly lookups, point updates, sequential range scans, structural modifications (`INSERT`-driven node splits), and dynamic workload phase transitions:
 
-- **`std::shared_mutex` Pessimistic Reader-Writer Baseline (`PessimisticRW` / `RwLock`):** Permits concurrent readers, but mutates shared lock state on every read.
-- **Optimistic Version-Based Baseline (`OptimisticVersion` / `VersionedLock`):** Uses atomic even/odd version checks over `std::atomic` node fields with bounded retries and `std::shared_mutex` fallback (`FallbackReadGuard`), eliminating C++20 seqlock UB while paying retry/fallback penalties under write skew.
-- **MCS Queue-Lock Baseline (`McsExclusive` / `McsLock`):** Mellor-Crummey & Scott FIFO queue lock with local spinning on caller-owned `McsQNode`s (exclusive synchronization; no shared-read concurrency claimed).
-- **OPAL-Inspired Operation-Aware Hybrid Design (`OpalHybrid` / `OpalHybridLock`):**
-  1. Optimistic version-based validation for read-only lookups (`GET`, `RANGE_SCAN`).
-  2. Lightweight function-pointer-based update batching (`UpdateBatcher`, bounded lock-free MPSC ring + combiner commit) for `UPDATE`.
-  3. MCS queue locking (`SmoGuard`) for structural modifications (`INSERT` splits), while non-splitting `INSERT`s use a lightweight `NonSmoWriteGuard` without acquiring the MCS queue.
-- **Original Project Extension (`AdaptiveExtension` / `AdaptivePhaseController`):** A project-specific controller (toggleable via `--adaptive true/false` or `LockMode::AdaptiveExtension`, disabled by default in `OpalHybrid`) that adapts batch size, optimistic retry limit, and bounded backpressure across workload phase shifts using hysteresis and cooldown without altering synchronization correctness.
+- **Pessimistic Reader-Writer Locking (`PessimisticRW` / `RwLock`):** Uses `std::shared_mutex` per index partition. Although logical reads share the mutex, every shared acquisition writes to lock metadata and incurs cache-line coherence ping-pong under high read concurrency.
+- **Optimistic Versioned Locking (`OptimisticVersion` / `VersionedLock`):** Validates lock-free optimistic read critical sections using atomic sequence versions and `std::atomic` node payloads with bounded retries and explicit `FallbackReadGuard` (`std::shared_mutex`) fallback, eliminating C++20 seqlock undefined behavior while paying retry/fallback penalties under skewed updates.
+- **MCS Queue Locking (`McsExclusive` / `McsLock`):** Implements Mellor-Crummey & Scott FIFO local-spinning queues over caller-owned `McsQNode` structures. Because `McsLock` is strictly exclusive, point reads do not share critical sections, trading read concurrency for predictable FIFO handoff under write contention.
+- **OPAL-Inspired Operation-Aware Hybrid Synchronization (`OpalHybrid` / `OpalHybridLock`):** Separates synchronization mechanisms by operation semantics:
+  1. Optimistic version validation (`GET`, `RANGE_SCAN`) avoiding shared-state stores on the read common path.
+  2. Function-pointer-based lock-free update batching (`UpdateBatcher`, bounded Vyukov-style MPSC ring + combiner commit) for `UPDATE` operations.
+  3. Exclusive `McsLock` queue acquisition (`SmoGuard`) reserved for structural modifications (leaf/internal/root splits during `INSERT`), while non-splitting `INSERT`s acquire a lightweight `NonSmoWriteGuard` without entering the MCS queue.
+- **Original Project Extension (`AdaptiveExtension` / `AdaptivePhaseController`):** An independent extension (disabled by default in `OpalHybrid`, enabled via `--lock adaptive` or `--adaptive true`) that adapts batching threshold, optimistic retry limits, and backpressure across `LOW_CONTENTION`, `MODERATE_CONTENTION`, and `HIGH_CONTENTION` regimes using hysteresis and cooldown timers without altering synchronization safety guarantees.
 
-> **Research Integrity Distinction:** `OpalHybridLock` implements an OPAL-inspired architecture tailored to our partitioned C++20 B+ Tree rather than claiming byte-for-byte reproduction of the original VLDB 2026 RS3Lab implementation. `AdaptivePhaseController` is explicitly an original project extension.
+> **Research Integrity Distinction:** `OpalHybridLock` is an OPAL-inspired C++20 implementation tailored to our partitioned B+ Tree rather than claiming byte-for-byte reproduction of the original VLDB 2026 RS3Lab system. `AdaptivePhaseController` (`AdaptiveExtension`) is explicitly an original project extension and is logged separately from `OpalHybrid`.
 
 ---
 
-## 2. System Architecture Diagram
+## 2. System Architecture
 
-```text
-+-----------------------------------------------------------------------+
-|  Existing Educational Simulator (Root Directory — Preserved Untouched) |
-|  main.py  |  thread_models.py  |  synchronization.py  |  visualizer.py |
-+-----------------------------------------------------------------------+
-                   (Independent; zero shared runtime dependencies)
+`OpalLock-Bench` decouples workload generation, concurrent index synchronization baselines, low-overhead instrumentation, offline statistical validation, and publication-quality plotting inside a standalone CMake C++20 + Python analysis architecture:
 
-+-----------------------------------------------------------------------+
-|                     opallock_bench/ (C++20 Benchmark)                 |
-+-----------------------------------------------------------------------+
-|  CLI & Config Layer                                                   |
-|  src/main.cpp  <--  CLI flags / config/experiments.yaml               |
-|  environment_info.cpp (OS, CPU, RAM, compiler, git commit, affinity)  |
-+-----------------------------------------------------------------------+
-          |
-          v
-+-----------------------------------------------------------------------+
-|  Benchmark & Validation Pipeline (benchmarks/)                        |
-|  correctness_validator.cpp: std::map equivalence + pre/post checks    |
-|  key_generator.cpp: Uniform | Zipfian (Gray + Feistel) | Hot-Region   |
-|  workload_driver.cpp: Workload A | B | E (custom) | Phase-Shift       |
-|  benchmark_runner.cpp: Warm-up -> Barrier -> Measure -> Latency/CSV   |
-+-----------------------------------------------------------------------+
-          |
-          v
-+-----------------------------------------------------------------------+
-|  Partitioned B+ Tree + Synchronization Modes + Per-Thread Metrics     |
-|  PessimisticRW | OptimisticVersion | McsExclusive |                   |
-|  OpalHybrid (OPAL-Inspired) | AdaptiveExtension (Original Extension)  |
-+-----------------------------------------------------------------------+
-          |
-          v
-+-----------------------------------------------------------------------+
-|  Structured Experimental Artifacts (opallock_bench/results/)          |
-|  raw/<run_id>_raw.csv | summary/<run_id>_summary.csv                  |
-|  configs/<run_id>_config.yaml | logs/<run_id>_adaptive_transitions.csv|
-+-----------------------------------------------------------------------+
+```mermaid
+flowchart TD
+    RootSim["Root Educational Simulator (main.py, thread_models.py, synchronization.py, visualizer.py) - Untouched"]
+    Config["CLI (src/main.cpp) & YAML Config (config/experiments.yaml)"]
+    EnvInfo["EnvironmentMetadata (environment_info.cpp)"]
+    Runner["BenchmarkRunner (benchmark_runner.cpp)"]
+    Validator["CorrectnessValidator (std::map Reference & Invariants)"]
+    KeyGen["KeyGenerator (Uniform / Gray+Feistel Zipfian / Hot-Region)"]
+    Workload["WorkloadDriver (A, B, Custom E, PhaseShift)"]
+    Tree["PartitionedBPlusTree (16 Partitions, Leaf/Internal Capacity 64)"]
+
+    Rw["RwLock (PessimisticRW)"]
+    Opt["VersionedLock (OptimisticVersion)"]
+    Mcs["McsLock (McsExclusive)"]
+    Opal["OpalHybridLock (OpalHybrid + UpdateBatcher)"]
+    Adaptive["AdaptivePhaseController (AdaptiveExtension)"]
+
+    RawOut["results/raw/<run_id>_raw.csv & results/logs/<run_id>_timeseries.csv"]
+    Analysis["Python Analysis Pipeline (validate_results.py -> statistics.py -> analyze_results.py)"]
+    SummaryOut["results/summary/statistical_summary.csv & results/summary/research_findings.md"]
+    Plots["generate_plots.py -> results/figures/*.png"]
+
+    RootSim -. "Independent Directory" .- Config
+    Config --> Runner
+    EnvInfo --> Runner
+    Runner --> Validator
+    Runner --> KeyGen
+    Runner --> Workload
+    Workload --> Tree
+    Tree --> Rw
+    Tree --> Opt
+    Tree --> Mcs
+    Tree --> Opal
+    Opal -. "Optional (--adaptive true)" .-> Adaptive
+    Runner --> RawOut
+    RawOut --> Analysis
+    Analysis --> SummaryOut
+    RawOut --> Plots
+    SummaryOut --> Plots
 ```
 
+### Module Layout (`opallock_bench/`)
+
+- [`CMakeLists.txt`](CMakeLists.txt): Standalone C++20 build (`opallock_common`, `opallock_bench`, 6 test executables, 8 CTest targets, optional `OPALLOCK_ENABLE_ASAN` and `OPALLOCK_ENABLE_TSAN`).
+- [`include/`](include/) & [`src/`](src/): Partitioned B+ Tree (`bplus_tree.hpp/.cpp`), synchronization primitives (`locks/`), workload/key generators (`workload/`, `benchmarks/`), per-thread cache-aligned metrics (`metrics/benchmark_metrics.hpp`), and CLI (`src/main.cpp`).
+- [`tests/`](tests/): C++ unit/stress suites (`foundation_tests.cpp`, `bptree_tests.cpp`, `sync_tests.cpp`, `concurrent_index_tests.cpp`, `hybrid_sync_tests.cpp`, `benchmark_tests.cpp`) and Python analysis tests ([`tests/test_analysis.py`](tests/test_analysis.py)).
+- [`analysis/`](analysis/): Validation ([`validate_results.py`](analysis/validate_results.py)), statistical engine ([`statistics.py`](analysis/statistics.py)), markdown/CSV synthesizer ([`analyze_results.py`](analysis/analyze_results.py)), and Matplotlib figure generator ([`generate_plots.py`](analysis/generate_plots.py)).
+- [`run_all.sh`](run_all.sh) & [`run_all.ps1`](run_all.ps1): Cross-platform end-to-end build, CTest, benchmark execution, validation, statistical reporting, and figure generation scripts.
+
 ---
 
-## 3. Experimental Setup & Hardware Specifications
+## 3. Experimental Setup
 
-### Workload Definitions & Operation Proportions
+### Workloads & Parameters ([`config/experiments.yaml`](config/experiments.yaml))
 
-| Workload | Proportions | Notes |
+| Parameter / Profile | Configured Specification | Notes |
 |---|---|---|
-| **Workload A (`--workload A`)** | `50% GET`, `50% UPDATE` | Update-heavy point workload. |
-| **Workload B (`--workload B`)** | `95% GET`, `5% UPDATE` | Read-mostly point workload. |
-| **Workload E (`--workload E`)** | `95% RANGE_SCAN`, `5% INSERT` | **Scan-heavy custom profile** (configurable scan length, default `20`; explicitly NOT claimed as an exact reproduction of every detail of the original YCSB Workload E). |
-| **Phase-Shift (`--workload phase-shift`)** | Phase 1: `95% GET`, `5% UPDATE` -> Phase 2: `10% GET`, `90% UPDATE` | Transitions at `phase_switch_fraction` (default `0.5`); Phase 2 concentrates accesses on a configurable hot-key region (`--hot-start`, `--hot-size`, `--hot-prob`). |
+| **Workload A (`workload_a`)** | `50% GET`, `50% UPDATE` | Update-heavy point access profile |
+| **Workload B (`workload_b`)** | `95% GET`, `5% UPDATE` | Read-mostly point access profile |
+| **Workload E (`workload_e`)** | `95% RANGE_SCAN` (len `20`), `5% INSERT` | Custom scan-heavy profile (not claimed as full YCSB-E equivalence) |
+| **Phase-Shift (`phase_shift`)** | Phase 1: `95% GET / 5% UPDATE` -> Phase 2: `10% GET / 90% UPDATE` | Switches at `phase_switch_fraction = 0.5`; Phase 2 focuses accesses on hot region |
+| **Thread Counts** | `1, 2, 4, 8, 16` | Multi-core contention sweep |
+| **Key Distributions** | `uniform`, `zipfian` (`theta = 0.99`) | Gray inversion over exact $\zeta(N, \theta)$ wrapped in bijective 4-round Feistel permutation |
+| **Index Configuration** | `1,000,000` initial keys, `16` partitions, leaf/internal capacity `64` | Key domain `i * 16` (`key_space_size = 16,000,000`) |
+| **Timing & Repetitions** | `warmup = 10s`, `measurement = 30s`, `repetitions = 5`, `seed = 42` | Repetition runs treated as independent experimental units |
+| **Latency Sampling** | `--latency-stride 64`, `100,000` max samples/thread | Algorithm R reservoir fallback (reported as sampled estimates) |
 
-### Key Distribution Methodology (`key_generator.hpp/.cpp`)
+### Host Hardware & Toolchain Disclosure
 
-- **Key Domain Layout (`KeyDomainLayout`):** Initial `dataset_size` keys map to `i * 16` (`key_space_size = dataset_size * 16`), leaving interleaved slots for collision-free `INSERT`s across all partitions.
-- **Uniform:** Per-thread `std::mt19937_64` (`seed ^ ((tid + 1) * golden_ratio)`) with `std::uniform_int_distribution`.
-- **Zipfian (`--distribution zipfian --theta 0.99`):** Genuine Gray et al. fast inversion over exact precomputed `zeta(N, theta)` (`0.0 < theta < 1.0`, `O(N)` one-time setup), wrapped in a bijective 4-round Feistel cycle-walking permutation so hot ranks spread deterministically across partitions rather than clustering solely in Partition 0 (unscrambled rank order is toggleable for distribution unit tests).
-- **Hot-Key Region (Phase-Shift Phase 2):** Samples within `[hot_region_start, hot_region_start + hot_region_size)` with probability `hot_access_probability` (default `0.90`).
+Collected from the local development host (`environment_info.cpp` falls back to `"unknown"` when executed without detectable OS/compiler fields):
 
-### Configuration Options & Defaults
-
-Default experimental baseline: `dataset_size = 1,000,000`, `thread_counts = {1, 2, 4, 8, 16}`, `range_scan_length = 20`, `warmup = 10s`, `duration = 30s`, `repetitions = 5`, `seed = 42`. All parameters are overridable via CLI (`--help`) or `config/experiments.yaml`.
-
-### Measurement Methodology, Latency & Metrics Definitions
-
-- **Pre- and Post-Run Validation (`correctness_validator.cpp`):** Excluded strictly from timed intervals. Pre-run checks `bulk_load` count, invariants, and 32 deterministic spot lookups; `--validate-correctness` runs an isolated 500-op equivalence check against `std::map<Key, Value>`. Post-run checks worker error count, exact final key count (`dataset_size + total_inserts`), and `verify_invariants()`.
-- **Synchronized Warm-Up & Measurement (`benchmark_runner.cpp`):** Workers coordinate via `PhaseBarrier` across: Setup -> Warm-up -> Metrics Reset -> Monotonic Timed Measurement (`std::chrono::steady_clock`) -> Clean Join -> Post Validation.
-- **Low-Overhead Metrics & Latency Estimation:** Per-thread `AlignedThreadMetricsSlot` counters avoid shared atomic hot-path contention. Latency percentiles (`p50`, `p95`, `p99`, `mean`, `max`) are computed from preallocated per-thread vectors (`max_latency_samples_per_thread = 100,000`) populated via strided sampling (`--latency-stride`, default `64`) with deterministic Algorithm R reservoir fallback (explicitly documented as sampled percentile estimates).
-- **Adaptive Controller Telemetry:** Records enabled/disabled status, transition count, nanosecond time in `LOW_CONTENTION` / `MODERATE_CONTENTION` / `HIGH_CONTENTION`, transition timestamps relative to measurement start, and exact `trigger_reason` strings in `results/logs/<run_id>_adaptive_transitions.csv`.
-
-### Raw CSV Schema & Output Layout
-
-Never overwrites existing files (generates unique `run_id` per invocation):
-- `results/raw/<run_id>_raw.csv`: 1 row per repetition (`run_id`, `timestamp_iso8601`, `is_smoke_test`, `run_status`, `failure_reason`, `lock_mode`, `lock_provenance`, `adaptive_enabled`, `workload`, `thread_count`, `dataset_size`, `key_distribution`, `zipf_theta`, `range_scan_length`, `random_seed`, `warmup_seconds`, `target_measurement_seconds`, `actual_elapsed_seconds`, `repetition_index`, `total_operations`, `throughput_ops_per_sec`, `throughput_mops`, `latency_samples`, `latency_sample_stride`, `mean_ns`, `p50_ns`, `p95_ns`, `p99_ns`, `max_ns`, synchronization counters, adaptive state durations, and hardware/build metadata).
-- `results/summary/<run_id>_summary.csv`: Per-configuration aggregate means (`mean_throughput_ops_sec`, `min/max`, `mean_p50/p95/p99_ns`, `mean_avg_batch_size`, `total_smo_count`, `valid_repetitions`, `failed_repetitions`).
-- `results/configs/<run_id>_config.yaml`: Exact run configuration + detected host metadata snapshot.
-- `results/logs/<run_id>_adaptive_transitions.csv` & `<run_id>_failures.log` (when failures occur).
-
-### Hardware Metadata Collection & Development Host Specs
-
-`environment_info.cpp` detects OS/kernel, CPU model, physical/logical core count, total RAM, compiler/C++ standard, build type, optimization flags, Git SHA, CPU frequency governor (Linux), and records `cpu_affinity = "not_pinned"` (any undetectable field records `"unknown"` rather than guessing).
-
-Observed development machine:
-- **OS:** `Windows-10-10.0.26200-SP0` (`AMD64`; WSL2 `Ubuntu` installed)
-- **CPU:** `Intel64 Family 6 Model 126 Stepping 5, GenuineIntel` (`2` physical cores, `4` logical processors)
-- **RAM:** `7.77 GiB`
-- **C++20 / CMake Toolchain:** Not installed locally during Phases 1–4.
+| Hardware / Environment Field | Observed Development Host Value | Status / Notes |
+|---|---|---|
+| **OS / Platform** | `Windows-10-10.0.26200-SP0` (`AMD64`, WSL2 `Ubuntu` present) | Detected locally |
+| **CPU Model** | `Intel64 Family 6 Model 126 Stepping 5, GenuineIntel` | Detected locally |
+| **Physical / Logical Cores** | `2` physical cores / `4` logical processors | Detected locally |
+| **Total System RAM** | `7.77 GiB` | Detected locally |
+| **CPU Frequency / Governor** | `Unknown` | Not queried / not forced on local Windows host |
+| **NUMA Topology** | `Unknown` | Not exposed locally (laptop-class 2-core package) |
+| **C++20 Compiler & CMake** | **Not installed locally** | Verified absent (`cmake`, `ctest`, `g++`, `clang++`, `cl` missing on host & WSL2) |
+| **CPU Affinity** | `not_pinned` | Documented default in `environment_info.cpp` |
 
 ---
 
-## 4. Embedded Benchmark Plots & Quantitative Takeaways
+## 4. Key Quantitative Results & Figures
 
-> **Status: PENDING (Phase 5).**
->
-> Phase 4 implements the measurement harness and CSV generation pipeline; **no full benchmark experiments have been executed on this machine yet**, and **zero synthetic numbers or plots are included**. Plot generation (`analysis/plot_results.py`) and quantitative interpretation will be finalized in Phase 5 from real measured CSVs.
+> [!WARNING]
+> **Status: PENDING EXPERIMENTAL DATA (0 Valid Benchmark Runs Executed Locally).**
+> Neither `cmake` nor a C++20 compiler (`g++`, `clang++`, `cl`) is installed on this development host or inside WSL2 `Ubuntu`, and `matplotlib` is not installed in the Python environment. Per strict scientific integrity rules, **zero synthetic CSVs, mock confidence intervals, or fabricated PNG figures have been generated.**
+
+### Planned Statistical Metrics & Hypotheses Under Test
+
+When executed via [`run_all.sh`](run_all.sh) or [`run_all.ps1`](run_all.ps1) on a machine with a C++20 toolchain and `matplotlib>=3.7`:
+
+- [`analysis/analyze_results.py`](analysis/analyze_results.py) aggregates strictly over comparable `(is_smoke_test, workload, key_distribution, zipf_theta, thread_count, dataset_size, measurement_seconds, build_type)` contexts, computing mean/median/stdev/CV throughput, exact **95% Student-$t$ confidence intervals** (`t_critical_95`), P50/P95/P99 latencies in microseconds, optimistic abort rates, batch sizes, structural split counts (`smo_total`), adaptive transition counts, and relative improvements against matching `pessimistic_rw` baselines into [`results/summary/research_findings.md`](results/summary/research_findings.md) and `results/summary/statistical_summary.csv`.
+- [`analysis/generate_plots.py`](analysis/generate_plots.py) generates three 300 DPI research figures strictly from verified CSV rows:
+  1. `results/figures/throughput_scalability.png` — Throughput (Mops/sec) vs thread count across all five synchronization modes with 95% Student-$t$ error bars.
+  2. `results/figures/tail_latency_comparison.png` — P50 / P95 / P99 latency (microseconds) across synchronization modes at comparable high contention.
+  3. `results/figures/phase_shift_adaptation.png` — Interval throughput (`Mops/sec`) over elapsed time across Phase 1 -> Phase 2 transition, plotted strictly from `results/logs/*_timeseries.csv` and `results/logs/*_adaptive_transitions.csv` (explicitly skipped when time-series telemetry is absent).
+
+See [`results/summary/research_findings.md`](results/summary/research_findings.md) for the current audit status report.
 
 ---
 
-## 5. One-Command Reproduction Steps
+## 5. Reproducibility Instructions
 
-### Linux / WSL Build, Tests, and Example CLI Runs
+### Prerequisites
+
+- **C++ Build & Benchmark Execution:** CMake `>= 3.20` and a C++20 compiler (`GCC >= 11`, `Clang >= 14`, or `MSVC 2022`).
+- **Python Validation & Statistical Summary:** Python `>= 3.10` (standard library only for [`validate_results.py`](analysis/validate_results.py), [`statistics.py`](analysis/statistics.py), [`analyze_results.py`](analysis/analyze_results.py), and [`tests/test_analysis.py`](tests/test_analysis.py)).
+- **Optional Figure Rendering:** `pip install -r opallock_bench/analysis/requirements.txt` (`matplotlib>=3.7`; `numpy`/`pandas` optional).
+
+### Linux / WSL2 One-Command Reproduction
 
 ```bash
 cd opallock_bench
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
 
-# Validate configuration & sequential std::map equivalence
-./build/opallock_bench --config config/experiments.yaml --validate-only
-./build/opallock_bench --validate-correctness --seed 42
+# Fast smoke benchmark + build + CTest + Python validation, statistics & plots
+./run_all.sh
 
-# Example benchmark commands
-./build/opallock_bench --workload A --threads 8 --distribution zipfian --seed 42
-./build/opallock_bench --workload phase-shift --threads 8 --duration 60 --adaptive true
+# Full multi-thread, multi-workload experimental suite (config/experiments.yaml)
+OPALLOCK_MODE=full ./run_all.sh
 
-# Labeled short smoke test
-./build/opallock_bench --smoke --workload all --threads 1,2 --distribution zipfian --seed 42
+# Sanitizer verification runs (GCC / Clang on Linux or WSL2)
+OPALLOCK_BUILD_DIR=build-asan OPALLOCK_BUILD_TYPE=RelWithDebInfo OPALLOCK_ENABLE_ASAN=ON ./run_all.sh
+OPALLOCK_BUILD_DIR=build-tsan OPALLOCK_BUILD_TYPE=RelWithDebInfo OPALLOCK_ENABLE_TSAN=ON ./run_all.sh
+
+# Re-run Python validation, statistics, and plotting without rebuilding C++
+OPALLOCK_ANALYSIS_ONLY=1 ./run_all.sh
 ```
 
-Sanitizer builds (Linux / WSL with GCC 11+ or Clang 14+):
-
-```bash
-OPALLOCK_BUILD_DIR=build-asan OPALLOCK_BUILD_TYPE=RelWithDebInfo OPALLOCK_ENABLE_ASAN=ON ./scripts/run_all.sh
-OPALLOCK_BUILD_DIR=build-tsan OPALLOCK_BUILD_TYPE=RelWithDebInfo OPALLOCK_ENABLE_TSAN=ON ./scripts/run_all.sh
-```
-
-### Windows PowerShell Build & Verification
+### Windows PowerShell One-Command Reproduction
 
 ```powershell
 cd opallock_bench
-cmake -S . -B build
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
-.\build\Release\opallock_bench.exe --smoke --workload A --threads 2 --distribution zipfian --seed 42
+
+# Smoke benchmark + build + CTest + Python validation, statistics & plots
+.\run_all.ps1 -Mode smoke
+
+# Full configured experimental sweep
+.\run_all.ps1 -Mode full
+
+# Python analysis and validation checks only (no C++ compiler required)
+.\run_all.ps1 -AnalysisOnly
+```
+
+### Standalone Python Verification Commands
+
+```bash
+python -B -m unittest opallock_bench/tests/test_analysis.py -v
+python -B opallock_bench/analysis/validate_results.py
+python -B opallock_bench/analysis/analyze_results.py
+python -B opallock_bench/analysis/generate_plots.py --check
 ```
 
 ---
 
-## 6. Limitations & Threats to Validity
+## 6. Threats to Validity & Future Work
 
-1. **Unverified Local C++ Compilation & Execution:** Neither `cmake` nor a C++20 compiler (`g++`, `clang++`, `cl`) is installed on this host or WSL2 `Ubuntu`; compilation, CTest execution (`OpalLock.BenchmarkHarnessTests` and all prior suites), sanitizers, and live CSV generation remain unverified locally.
-2. **Host Concurrency Ceiling:** Local development machine has 2 physical / 4 logical cores; 8- and 16-thread sweeps will oversubscribe unless run on higher-core hardware.
-3. **No Thread Pinning Implemented:** `cpu_affinity` is explicitly reported as `not_pinned`; OS thread migration may increase variance in multi-socket/NUMA runs.
-4. **Sampled Latency Percentiles:** Latency quantiles are estimated via strided/reservoir sampling (`--latency-stride`, default `64`) rather than recording every operation, avoiding OOM on long runs.
-5. **Custom Scan-Heavy Workload E:** `Workload E` (`95% RANGE_SCAN`, `5% INSERT`, length `20`) is a scan-heavy custom profile and not a full YCSB-E reproduction.
-6. **Partition-Level Locking & Conservative Arena:** Synchronization and node reclamation operate at partition level (no `DELETE` operation).
+1. **Unverified Local C++ Compilation & Runtime Execution:** Because `cmake`, `ctest`, and C++20 compilers (`g++`, `clang++`, `cl`) are absent on this host and WSL2 `Ubuntu`, compilation of all C++ targets, execution of all 8 CTest targets (`OpalLock.FoundationTests` through `OpalLock.CliCorrectnessEquivalence`), ASan/UBSan/TSan runs, and live CSV generation remain **unverified** until run on a C++20 host.
+2. **Host Concurrency Ceiling (`2` Physical / `4` Logical Cores):** Full thread sweeps (`8` and `16` threads) on the current host will oversubscribe physical cores. Genuine multicore scalability characterization requires `>= 16` physical cores.
+3. **Lack of Thread Pinning & Frequency Lock:** `cpu_affinity` is recorded as `not_pinned` and CPU frequency scaling is uncontrolled on consumer OS environments, introducing scheduling jitter across repetitions.
+4. **Sampled Tail Latency:** Latency percentiles (`p50`, `p95`, `p99`, `max`) rely on strided sampling (`--latency-stride 64`) with Algorithm R reservoir fallback rather than tracing every operation, balancing memory overhead against exactness on extreme multi-million-op runs.
+5. **Workload Scope & Custom `Workload E`:** Workloads cover synthetic Zipfian/Uniform/Hot-key point and range patterns (`Workload E` uses custom fixed-length scans and inserts); `DELETE` operations and persistent recovery are outside current scope.
+6. **Partition-Level Locking & Monotonic Arena Allocation:** Structural locks and optimistic versions guard whole B+ Tree partitions, and index node storage uses monotonic arena ownership (safe without hazard pointers/EBR because `DELETE` is omitted; supporting `DELETE` in future work will require epoch-based memory reclamation).
