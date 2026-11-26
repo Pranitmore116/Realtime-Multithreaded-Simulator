@@ -43,6 +43,10 @@ figures/*.png
 figures/*.pdf
 figures/*.svg
 !figures/.gitkeep
+results/figures/*.png
+results/figures/*.pdf
+results/figures/*.svg
+!results/figures/.gitkeep
 
 # Python analysis caches
 __pycache__/
