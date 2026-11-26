@@ -3,52 +3,68 @@
 #include "locks/index_lock.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <optional>
-#include <stdexcept>
+#include <shared_mutex>
 
 namespace opallock {
 
-/// Conventional optimistic version-based lock baseline (Optimistic Lock Coupling style).
+/// Safe optimistic version-based lock baseline (even = quiescent, odd = write in progress).
 ///
-/// Readers never acquire mutual exclusion; instead they sample an even version
-/// token via try_begin_read(), speculatively inspect node state, and confirm
-/// consistency with validate_read(). Writers serialize via WriteGuard.
+/// Memory-model & data-race-freedom design:
+///   - A naive seqlock reading/writing non-atomic C++ fields is Undefined Behavior.
+///   - Writers serialize on `fallback_mutex_`, bump `version_` to odd with a release
+///     store + seq_cst fence before mutating std::atomic B+ Tree node fields
+///     (`memory_order_release`), and publish the next even version (`memory_order_release`).
+///   - Optimistic readers call try_begin_read() (`memory_order_acquire`), read only
+///     std::atomic fields (`memory_order_acquire`) within a stable node arena, and
+///     validate with validate_read() (`memory_order_acquire`) before trusting results.
+///   - If retries exceed the configured retry limit, FallbackReadGuard acquires a
+///     shared lock on `fallback_mutex_` to guarantee starvation-free progress.
 ///
-/// Phase 1 Status: Interface stub only.
+/// Trade-offs:
+///   - Fast-path reads perform zero writes to shared lock state.
+///   - Atomic node payloads and stable node retention avoid C++20 data races and
+///     premature reclamation UB, at the cost of per-field atomic ordering constraints
+///     and deferred node reclamation until partition teardown.
 class VersionedLock {
 public:
     class WriteGuard {
     public:
-        explicit WriteGuard(VersionedLock& lock) : lock_(&lock) {
-            if (!lock_->is_implemented()) {
-                throw std::logic_error("VersionedLock::WriteGuard is not implemented in Phase 1 foundation");
-            }
-            // TODO(Phase 2): Acquire exclusive writer bit and increment version to odd.
-            owns_lock_ = true;
-        }
-
-        ~WriteGuard() {
-            if (owns_lock_ && lock_ != nullptr) {
-                unlock();
-            }
-        }
+        explicit WriteGuard(VersionedLock& lock);
+        WriteGuard(VersionedLock& lock, std::try_to_lock_t) noexcept;
+        ~WriteGuard();
 
         WriteGuard(const WriteGuard&) = delete;
         WriteGuard& operator=(const WriteGuard&) = delete;
         WriteGuard(WriteGuard&&) = delete;
         WriteGuard& operator=(WriteGuard&&) = delete;
 
-        void unlock() noexcept {
-            if (owns_lock_ && lock_ != nullptr) {
-                // TODO(Phase 2): Increment version to even and clear writer bit with release semantics.
-                owns_lock_ = false;
-            }
-        }
-
+        void unlock() noexcept;
         [[nodiscard]] bool owns_lock() const noexcept { return owns_lock_; }
 
     private:
         VersionedLock* lock_{nullptr};
+        bool owns_lock_{false};
+        std::uint64_t entry_version_{0};
+    };
+
+    class FallbackReadGuard {
+    public:
+        explicit FallbackReadGuard(const VersionedLock& lock);
+        ~FallbackReadGuard();
+
+        FallbackReadGuard(const FallbackReadGuard&) = delete;
+        FallbackReadGuard& operator=(const FallbackReadGuard&) = delete;
+        FallbackReadGuard(FallbackReadGuard&&) = delete;
+        FallbackReadGuard& operator=(FallbackReadGuard&&) = delete;
+
+        void unlock() noexcept;
+        [[nodiscard]] bool owns_lock() const noexcept { return owns_lock_; }
+
+    private:
+        const VersionedLock* lock_{nullptr};
         bool owns_lock_{false};
     };
 
@@ -72,27 +88,21 @@ public:
             .supports_optimistic_reads = true,
             .supports_batched_updates = false,
             .uses_mcs_smo_queue = false,
-            .status = ImplementationStatus::StubOnly,
+            .status = ImplementationStatus::Implemented,
         };
     }
 
     [[nodiscard]] bool is_implemented() const noexcept {
-        return false;
+        return true;
     }
 
-    [[nodiscard]] std::optional<VersionToken> try_begin_read() const noexcept {
-        // TODO(Phase 2): Load atomic version word with acquire fence; return nullopt if odd/locked.
-        return std::nullopt;
-    }
-
-    [[nodiscard]] bool validate_read(VersionToken token) const noexcept {
-        // TODO(Phase 2): Issue acquire fence and compare current version == token.version.
-        (void)token;
-        return false;
-    }
+    [[nodiscard]] std::optional<VersionToken> try_begin_read() const noexcept;
+    [[nodiscard]] bool validate_read(VersionToken token) const noexcept;
+    [[nodiscard]] std::uint64_t current_version() const noexcept;
 
 private:
-    std::atomic<std::uint64_t> version_{0};
+    alignas(kCacheLineBytes) std::atomic<std::uint64_t> version_{0};
+    alignas(kCacheLineBytes) mutable std::shared_mutex fallback_mutex_{};
 };
 
 static_assert(OptimisticVersionLockable<VersionedLock>);
