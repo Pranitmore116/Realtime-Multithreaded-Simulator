@@ -3,47 +3,32 @@
 #include "locks/index_lock.hpp"
 
 #include <atomic>
-#include <stdexcept>
+#include <mutex>
 
 namespace opallock {
 
-/// Conventional exclusive queue-based spinlock using the Mellor-Crummey & Scott (MCS) algorithm.
+/// Genuine Mellor-Crummey & Scott (MCS) FIFO queue-based exclusive spinlock.
 ///
-/// Threads enqueue a caller-owned McsQNode onto the shared atomic tail pointer and
-/// spin locally on McsQNode::locked, eliminating cross-core cache-line ping-pong
-/// under heavy exclusive contention.
+/// Threads enqueue a caller-owned cache-line-aligned McsQNode onto the atomic
+/// `tail_` pointer and spin exclusively on their own `qnode.locked` flag,
+/// preventing global coherence ping-pong under high exclusive contention.
 ///
-/// Phase 1 Status: Interface stub only.
+/// Ownership rule: Each concurrent acquisition must supply its own independent
+/// McsQNode whose lifetime spans from acquire through release.
 class McsLock {
 public:
     class McsGuard {
     public:
-        McsGuard(McsLock& lock, McsQNode& qnode) : lock_(&lock), qnode_(&qnode) {
-            if (!lock_->is_implemented()) {
-                throw std::logic_error("McsLock::McsGuard is not implemented in Phase 1 foundation");
-            }
-            // TODO(Phase 2): Initialize qnode_, exchange tail_, and spin on qnode_->locked if needed.
-            owns_lock_ = true;
-        }
-
-        ~McsGuard() {
-            if (owns_lock_ && lock_ != nullptr && qnode_ != nullptr) {
-                unlock();
-            }
-        }
+        McsGuard(McsLock& lock, McsQNode& qnode) noexcept;
+        McsGuard(McsLock& lock, McsQNode& qnode, std::try_to_lock_t) noexcept;
+        ~McsGuard();
 
         McsGuard(const McsGuard&) = delete;
         McsGuard& operator=(const McsGuard&) = delete;
         McsGuard(McsGuard&&) = delete;
         McsGuard& operator=(McsGuard&&) = delete;
 
-        void unlock() noexcept {
-            if (owns_lock_ && lock_ != nullptr && qnode_ != nullptr) {
-                // TODO(Phase 2): Hand off ownership to qnode_->next or CAS tail_ to nullptr.
-                owns_lock_ = false;
-            }
-        }
-
+        void unlock() noexcept;
         [[nodiscard]] bool owns_lock() const noexcept { return owns_lock_; }
 
     private:
@@ -72,16 +57,24 @@ public:
             .supports_optimistic_reads = false,
             .supports_batched_updates = false,
             .uses_mcs_smo_queue = false,
-            .status = ImplementationStatus::StubOnly,
+            .status = ImplementationStatus::Implemented,
         };
     }
 
     [[nodiscard]] bool is_implemented() const noexcept {
-        return false;
+        return true;
+    }
+
+    void lock(McsQNode& qnode) noexcept;
+    [[nodiscard]] bool try_lock(McsQNode& qnode) noexcept;
+    void unlock(McsQNode& qnode) noexcept;
+
+    [[nodiscard]] bool is_contended() const noexcept {
+        return tail_.load(std::memory_order_acquire) != nullptr;
     }
 
 private:
-    std::atomic<McsQNode*> tail_{nullptr};
+    alignas(kCacheLineBytes) std::atomic<McsQNode*> tail_{nullptr};
 };
 
 static_assert(McsQueueLockable<McsLock>);
