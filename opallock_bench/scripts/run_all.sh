@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpalLock-Bench One-Command Reproducibility Entrypoint (Phase 3)
+# OpalLock-Bench One-Command Reproducibility Entrypoint (Phase 4)
 #
-# In Phase 3, this script executes the genuinely implemented stages:
+# In Phase 4, this script executes:
 #   1. Configure and build the C++20 CMake project (with optional sanitizers).
-#   2. Run CTest (foundation, B+ Tree, synchronization baselines, concurrent stress,
-#      hybrid synchronization + adaptive controller, CLI config validation).
-#   3. Validate config/experiments.yaml via CLI.
-#   4. Verify the analysis script in non-fabricating check mode.
+#   2. Run CTest (foundation, B+ Tree, baselines, concurrent stress, hybrid sync,
+#      benchmark harness tests, CLI validation, sequential equivalence check).
+#   3. Run a short labeled SMOKE benchmark if OPALLOCK_RUN_SMOKE=1 (or full suite if
+#      OPALLOCK_RUN_FULL=1) into results/.
+#   4. Validate CSV check state via analysis/plot_results.py --check.
 #
-# YCSB benchmark sweeps and figure generation remain reserved for Phases 4-5.
+# Publication figure rendering and statistical report generation belong to Phase 5.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPALLOCK_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -41,13 +42,29 @@ cmake --build "${BUILD_DIR}" --config "${BUILD_TYPE}" --parallel
 echo "==> Running CTest suite..."
 ctest --test-dir "${BUILD_DIR}" --build-config "${BUILD_TYPE}" --output-on-failure
 
-echo "==> Validating experiment configuration via CLI..."
+BENCH_BIN=""
 if [[ -x "${BUILD_DIR}/opallock_bench" ]]; then
-    "${BUILD_DIR}/opallock_bench" --config "${OPALLOCK_ROOT}/config/experiments.yaml" --validate-only
+    BENCH_BIN="${BUILD_DIR}/opallock_bench"
 elif [[ -x "${BUILD_DIR}/${BUILD_TYPE}/opallock_bench.exe" ]]; then
-    "${BUILD_DIR}/${BUILD_TYPE}/opallock_bench.exe" --config "${OPALLOCK_ROOT}/config/experiments.yaml" --validate-only
+    BENCH_BIN="${BUILD_DIR}/${BUILD_TYPE}/opallock_bench.exe"
 elif [[ -x "${BUILD_DIR}/opallock_bench.exe" ]]; then
-    "${BUILD_DIR}/opallock_bench.exe" --config "${OPALLOCK_ROOT}/config/experiments.yaml" --validate-only
+    BENCH_BIN="${BUILD_DIR}/opallock_bench.exe"
+fi
+
+if [[ -n "${BENCH_BIN}" ]]; then
+    echo "==> Validating config and sequential reference equivalence..."
+    "${BENCH_BIN}" --config "${OPALLOCK_ROOT}/config/experiments.yaml" --validate-only
+    "${BENCH_BIN}" --validate-correctness --seed 42
+
+    if [[ "${OPALLOCK_RUN_SMOKE:-0}" == "1" ]]; then
+        echo "==> Running labeled SMOKE benchmark..."
+        "${BENCH_BIN}" --smoke --workload all --threads 1,2 --distribution zipfian --seed 42 \
+            --output-dir "${OPALLOCK_ROOT}/results"
+    elif [[ "${OPALLOCK_RUN_FULL:-0}" == "1" ]]; then
+        echo "==> Running full benchmark suite from config/experiments.yaml..."
+        "${BENCH_BIN}" --config "${OPALLOCK_ROOT}/config/experiments.yaml" --run-suite \
+            --output-dir "${OPALLOCK_ROOT}/results"
+    fi
 fi
 
 if command -v python3 >/dev/null 2>&1; then
@@ -56,7 +73,6 @@ elif command -v python >/dev/null 2>&1; then
     python "${OPALLOCK_ROOT}/analysis/plot_results.py" --check
 fi
 
-# TODO(Phase 4): Execute YCSB-A, YCSB-B, YCSB-E, and dynamic phase-shift sweep -> results/*.csv
-# TODO(Phase 5): Generate throughput, tail-latency, and phase-shift figures -> figures/*.png
+# TODO(Phase 5): Generate statistical summary and publication figures -> figures/*.png
 
-echo "==> Phase 3 build and verification complete."
+echo "==> Phase 4 build and verification complete."
