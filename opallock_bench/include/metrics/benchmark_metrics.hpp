@@ -2,7 +2,12 @@
 
 #include "common/types.hpp"
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace opallock {
@@ -25,6 +30,70 @@ struct LockContentionStats {
     std::uint64_t smo_operations{0};
     std::uint64_t exclusive_acquisitions{0};
     std::uint64_t shared_acquisitions{0};
+};
+
+/// Detailed per-thread / aggregated synchronization instrumentation snapshot.
+struct IndexMetricsSnapshot {
+    std::uint64_t read_operations{0};
+    std::uint64_t write_operations{0};
+    std::uint64_t optimistic_attempts{0};
+    std::uint64_t optimistic_validations_succeeded{0};
+    std::uint64_t optimistic_validations_failed{0};
+    std::uint64_t optimistic_retries{0};
+    std::uint64_t optimistic_fallbacks{0};
+    std::uint64_t mcs_acquisitions{0};
+    std::uint64_t rw_shared_acquisitions{0};
+    std::uint64_t rw_exclusive_acquisitions{0};
+    std::uint64_t lock_wait_ns{0};
+    std::uint64_t lock_wait_samples{0};
+};
+
+/// Cache-line-aligned per-thread atomic metric counters.
+/// Single-writer relaxed updates avoid cross-core cache bouncing and RMW overhead
+/// while remaining data-race-free when aggregated by snapshot readers.
+struct alignas(64) AlignedThreadMetricsSlot {
+    std::atomic<std::uint64_t> read_operations{0};
+    std::atomic<std::uint64_t> write_operations{0};
+    std::atomic<std::uint64_t> optimistic_attempts{0};
+    std::atomic<std::uint64_t> optimistic_validations_succeeded{0};
+    std::atomic<std::uint64_t> optimistic_validations_failed{0};
+    std::atomic<std::uint64_t> optimistic_retries{0};
+    std::atomic<std::uint64_t> optimistic_fallbacks{0};
+    std::atomic<std::uint64_t> mcs_acquisitions{0};
+    std::atomic<std::uint64_t> rw_shared_acquisitions{0};
+    std::atomic<std::uint64_t> rw_exclusive_acquisitions{0};
+    std::atomic<std::uint64_t> lock_wait_ns{0};
+    std::atomic<std::uint64_t> lock_wait_samples{0};
+
+    static void add_relaxed(std::atomic<std::uint64_t>& counter, std::uint64_t delta) noexcept {
+        const std::uint64_t cur = counter.load(std::memory_order_relaxed);
+        counter.store(cur + delta, std::memory_order_relaxed);
+    }
+};
+
+/// Registry managing per-thread cache-line-aligned slots for one index instance.
+/// Thread registration happens once per thread/index pair; steady-state lookups
+/// hit a thread-local pointer cache with zero mutex locks or atomic RMWs.
+class PerThreadMetricsRegistry {
+public:
+    PerThreadMetricsRegistry();
+    ~PerThreadMetricsRegistry() = default;
+
+    PerThreadMetricsRegistry(const PerThreadMetricsRegistry&) = delete;
+    PerThreadMetricsRegistry& operator=(const PerThreadMetricsRegistry&) = delete;
+
+    [[nodiscard]] AlignedThreadMetricsSlot& local_slot();
+    [[nodiscard]] IndexMetricsSnapshot snapshot() const;
+    void reset();
+
+private:
+    struct Storage {
+        std::mutex mutex;
+        std::deque<AlignedThreadMetricsSlot> slots;
+    };
+
+    std::uint64_t registry_id_{0};
+    std::shared_ptr<Storage> storage_;
 };
 
 /// Single benchmark run record corresponding to one row in results/*.csv.

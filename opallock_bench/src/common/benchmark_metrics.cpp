@@ -6,6 +6,76 @@
 #include <stdexcept>
 
 namespace opallock {
+namespace {
+
+std::atomic<std::uint64_t> g_next_registry_id{1};
+
+}  // namespace
+
+PerThreadMetricsRegistry::PerThreadMetricsRegistry()
+    : registry_id_(g_next_registry_id.fetch_add(1ULL, std::memory_order_relaxed)),
+      storage_(std::make_shared<Storage>()) {}
+
+AlignedThreadMetricsSlot& PerThreadMetricsRegistry::local_slot() {
+    struct ThreadCache {
+        std::uint64_t registry_id{0};
+        std::weak_ptr<Storage> storage;
+        AlignedThreadMetricsSlot* slot{nullptr};
+    };
+
+    thread_local ThreadCache tls_cache{};
+
+    if (tls_cache.registry_id == registry_id_ && tls_cache.slot != nullptr && !tls_cache.storage.expired()) {
+        return *tls_cache.slot;
+    }
+
+    std::lock_guard<std::mutex> guard(storage_->mutex);
+    AlignedThreadMetricsSlot& created = storage_->slots.emplace_back();
+    tls_cache.registry_id = registry_id_;
+    tls_cache.storage = storage_;
+    tls_cache.slot = &created;
+    return created;
+}
+
+IndexMetricsSnapshot PerThreadMetricsRegistry::snapshot() const {
+    IndexMetricsSnapshot total{};
+    std::lock_guard<std::mutex> guard(storage_->mutex);
+    for (const auto& slot : storage_->slots) {
+        total.read_operations += slot.read_operations.load(std::memory_order_relaxed);
+        total.write_operations += slot.write_operations.load(std::memory_order_relaxed);
+        total.optimistic_attempts += slot.optimistic_attempts.load(std::memory_order_relaxed);
+        total.optimistic_validations_succeeded +=
+            slot.optimistic_validations_succeeded.load(std::memory_order_relaxed);
+        total.optimistic_validations_failed +=
+            slot.optimistic_validations_failed.load(std::memory_order_relaxed);
+        total.optimistic_retries += slot.optimistic_retries.load(std::memory_order_relaxed);
+        total.optimistic_fallbacks += slot.optimistic_fallbacks.load(std::memory_order_relaxed);
+        total.mcs_acquisitions += slot.mcs_acquisitions.load(std::memory_order_relaxed);
+        total.rw_shared_acquisitions += slot.rw_shared_acquisitions.load(std::memory_order_relaxed);
+        total.rw_exclusive_acquisitions += slot.rw_exclusive_acquisitions.load(std::memory_order_relaxed);
+        total.lock_wait_ns += slot.lock_wait_ns.load(std::memory_order_relaxed);
+        total.lock_wait_samples += slot.lock_wait_samples.load(std::memory_order_relaxed);
+    }
+    return total;
+}
+
+void PerThreadMetricsRegistry::reset() {
+    std::lock_guard<std::mutex> guard(storage_->mutex);
+    for (auto& slot : storage_->slots) {
+        slot.read_operations.store(0, std::memory_order_relaxed);
+        slot.write_operations.store(0, std::memory_order_relaxed);
+        slot.optimistic_attempts.store(0, std::memory_order_relaxed);
+        slot.optimistic_validations_succeeded.store(0, std::memory_order_relaxed);
+        slot.optimistic_validations_failed.store(0, std::memory_order_relaxed);
+        slot.optimistic_retries.store(0, std::memory_order_relaxed);
+        slot.optimistic_fallbacks.store(0, std::memory_order_relaxed);
+        slot.mcs_acquisitions.store(0, std::memory_order_relaxed);
+        slot.rw_shared_acquisitions.store(0, std::memory_order_relaxed);
+        slot.rw_exclusive_acquisitions.store(0, std::memory_order_relaxed);
+        slot.lock_wait_ns.store(0, std::memory_order_relaxed);
+        slot.lock_wait_samples.store(0, std::memory_order_relaxed);
+    }
+}
 
 std::string benchmark_csv_header() {
     return "experiment_name,workload_name,lock_mode,lock_provenance,distribution,zipf_theta,"

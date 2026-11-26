@@ -16,11 +16,11 @@ namespace {
 
 void print_usage(std::string_view program_name) {
     std::cout
-        << "OpalLock-Bench v0.1.0 (Phase 1 Foundation)\n"
+        << "OpalLock-Bench v0.2.0 (Phase 2 Concurrent B+ Tree & Baselines)\n"
         << "Usage: " << program_name << " [OPTIONS]\n\n"
         << "Options:\n"
         << "  --help, -h             Show this help message and exit.\n"
-        << "  --version, -v          Show version and Phase 1 build status.\n"
+        << "  --version, -v          Show version and build status.\n"
         << "  --config <path>        Path to experiment YAML configuration file.\n"
         << "  --check-config <path>  Alias for --config <path> --validate-only.\n"
         << "  --validate-only        Load and validate configuration without running benchmarks.\n";
@@ -34,7 +34,7 @@ void print_lock_catalog() {
         McsLock::capabilities(),
         OpalHybridLock::capabilities(),
     };
-    std::cout << "Registered synchronization interfaces:\n";
+    std::cout << "Registered synchronization primitives:\n";
     for (const auto& c : caps) {
         std::cout << "  - " << to_string(c.mode)
                   << " | provenance=" << to_string(c.provenance)
@@ -99,7 +99,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--version" || arg == "-v") {
-            std::cout << "OpalLock-Bench v0.1.0 (C++20 Phase 1 Foundation)\n";
+            std::cout << "OpalLock-Bench v0.2.0 (C++20 Phase 2 Concurrent Index & Baselines)\n";
             return 0;
         }
         if (arg == "--validate-only") {
@@ -121,12 +121,19 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    std::cout << "OpalLock-Bench v0.1.0 — Phase 1 Foundation\n";
+    std::cout << "OpalLock-Bench v0.2.0 — Phase 2 Concurrent B+ Tree & Baselines\n";
     print_lock_catalog();
 
-    const opallock::PartitionedBPlusTree stub_tree;
-    std::cout << "Index interface status: PartitionedBPlusTree ("
-              << opallock::to_string(stub_tree.implementation_status()) << ")\n";
+    const opallock::PartitionedBPlusTree rw_tree(
+        opallock::PartitionedBPlusTreeConfig{.lock_mode = opallock::LockMode::PessimisticRW}
+    );
+    const opallock::PartitionedBPlusTree opal_tree(
+        opallock::PartitionedBPlusTreeConfig{.lock_mode = opallock::LockMode::OpalHybrid}
+    );
+    std::cout << "PartitionedBPlusTree baseline status (pessimistic_rw/optimistic_version/mcs_exclusive): "
+              << opallock::to_string(rw_tree.implementation_status()) << '\n';
+    std::cout << "PartitionedBPlusTree OPAL hybrid status (reserved for Phase 3): "
+              << opallock::to_string(opal_tree.implementation_status()) << '\n';
 
     if (!config_path.empty()) {
         const auto loaded = opallock::load_experiment_config_yaml(config_path);
@@ -140,6 +147,6 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    std::cout << "\nNote: Benchmark execution engines and YCSB runners are reserved for Phases 2-4.\n";
+    std::cout << "\nNote: OPAL hybrid synchronization (Phase 3) and YCSB benchmark sweep (Phase 4) are pending.\n";
     return 0;
 }

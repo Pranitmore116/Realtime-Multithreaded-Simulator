@@ -2,8 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     OpalLockBench
-    VERSION 0.1.0
-    DESCRIPTION "OpalLock-Bench: Operation-Aware Hybrid Locking Research Benchmark (Phase 1 Foundation)"
+    VERSION 0.2.0
+    DESCRIPTION "OpalLock-Bench: Operation-Aware Hybrid Locking Research Benchmark (Phase 2)"
     LANGUAGES CXX
 )
 
@@ -18,10 +18,16 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(OPALLOCK_WERROR "Treat compiler warnings as errors" OFF)
+option(OPALLOCK_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer where supported" OFF)
+option(OPALLOCK_ENABLE_TSAN "Enable ThreadSanitizer where supported" OFF)
+
+if(OPALLOCK_ENABLE_ASAN AND OPALLOCK_ENABLE_TSAN)
+    message(FATAL_ERROR "OPALLOCK_ENABLE_ASAN and OPALLOCK_ENABLE_TSAN cannot be enabled simultaneously.")
+endif()
 
 find_package(Threads REQUIRED)
 
-# Strict warning flags shared across all OpalLock-Bench targets.
+# Strict warning flags and optional sanitizers shared across all OpalLock-Bench targets.
 add_library(opallock_warnings INTERFACE)
 target_compile_features(opallock_warnings INTERFACE cxx_std_20)
 
@@ -33,6 +39,12 @@ if(MSVC)
         /EHsc
         $<$<BOOL:${OPALLOCK_WERROR}>:/WX>
     )
+    if(OPALLOCK_ENABLE_ASAN)
+        target_compile_options(opallock_warnings INTERFACE /fsanitize=address)
+    endif()
+    if(OPALLOCK_ENABLE_TSAN)
+        message(WARNING "ThreadSanitizer is not supported by MSVC; use GCC or Clang on Linux/WSL for OPALLOCK_ENABLE_TSAN.")
+    endif()
 else()
     target_compile_options(opallock_warnings INTERFACE
         -Wall
@@ -43,13 +55,31 @@ else()
         -Wshadow
         $<$<BOOL:${OPALLOCK_WERROR}>:-Werror>
     )
+    if(OPALLOCK_ENABLE_ASAN)
+        if(MINGW)
+            message(WARNING "ASan/UBSan support on MinGW depends on Clang/runtime availability.")
+        endif()
+        target_compile_options(opallock_warnings INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(opallock_warnings INTERFACE -fsanitize=address,undefined)
+    elseif(OPALLOCK_ENABLE_TSAN)
+        if(WIN32)
+            message(WARNING "ThreadSanitizer is typically unsupported on native Windows toolchains; run on Linux/WSL.")
+        endif()
+        target_compile_options(opallock_warnings INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(opallock_warnings INTERFACE -fsanitize=thread)
+    endif()
 endif()
 
-# Core shared library: common types, YAML experiment loader, and metric schemas.
+# Core shared library: common types, YAML experiment loader, metric instrumentation,
+# synchronization baselines, and partitioned concurrent B+ Tree.
 add_library(opallock_common STATIC
     src/common/types.cpp
     src/common/workload_config.cpp
     src/common/benchmark_metrics.cpp
+    src/locks/rw_lock.cpp
+    src/locks/versioned_lock.cpp
+    src/locks/mcs_lock.cpp
+    src/index/bplus_tree.cpp
 )
 target_include_directories(opallock_common
     PUBLIC
@@ -71,9 +101,9 @@ target_link_libraries(opallock_bench
         opallock_warnings
 )
 
-# CTest integration and Phase 1 foundation tests.
+# CTest integration and Phase 1 + Phase 2 test suites.
 include(CTest)
-if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/foundation_tests.cpp")
+if(BUILD_TESTING)
     add_executable(opallock_foundation_tests
         tests/foundation_tests.cpp
     )
@@ -87,9 +117,48 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/foundation_tests.
             OPALLOCK_DEFAULT_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/config/experiments.yaml"
     )
 
+    add_executable(opallock_bptree_tests
+        tests/bptree_tests.cpp
+    )
+    target_link_libraries(opallock_bptree_tests
+        PRIVATE
+            opallock_common
+            opallock_warnings
+    )
+
+    add_executable(opallock_sync_tests
+        tests/sync_tests.cpp
+    )
+    target_link_libraries(opallock_sync_tests
+        PRIVATE
+            opallock_common
+            opallock_warnings
+    )
+
+    add_executable(opallock_concurrent_index_tests
+        tests/concurrent_index_tests.cpp
+    )
+    target_link_libraries(opallock_concurrent_index_tests
+        PRIVATE
+            opallock_common
+            opallock_warnings
+    )
+
     add_test(
         NAME OpalLock.FoundationTests
         COMMAND opallock_foundation_tests --config "${CMAKE_CURRENT_SOURCE_DIR}/config/experiments.yaml"
+    )
+    add_test(
+        NAME OpalLock.BPlusTreeTests
+        COMMAND opallock_bptree_tests
+    )
+    add_test(
+        NAME OpalLock.SynchronizationTests
+        COMMAND opallock_sync_tests
+    )
+    add_test(
+        NAME OpalLock.ConcurrentIndexTests
+        COMMAND opallock_concurrent_index_tests
     )
     add_test(
         NAME OpalLock.CliStartupAndConfigValidation
