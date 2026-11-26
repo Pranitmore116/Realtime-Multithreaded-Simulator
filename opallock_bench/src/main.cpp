@@ -16,7 +16,7 @@ namespace {
 
 void print_usage(std::string_view program_name) {
     std::cout
-        << "OpalLock-Bench v0.2.0 (Phase 2 Concurrent B+ Tree & Baselines)\n"
+        << "OpalLock-Bench v0.3.0 (Phase 3 Operation-Aware Hybrid Synchronization)\n"
         << "Usage: " << program_name << " [OPTIONS]\n\n"
         << "Options:\n"
         << "  --help, -h             Show this help message and exit.\n"
@@ -99,7 +99,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--version" || arg == "-v") {
-            std::cout << "OpalLock-Bench v0.2.0 (C++20 Phase 2 Concurrent Index & Baselines)\n";
+            std::cout << "OpalLock-Bench v0.3.0 (C++20 Phase 3 Operation-Aware Hybrid Synchronization)\n";
             return 0;
         }
         if (arg == "--validate-only") {
@@ -121,19 +121,19 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    std::cout << "OpalLock-Bench v0.2.0 — Phase 2 Concurrent B+ Tree & Baselines\n";
+    std::cout << "OpalLock-Bench v0.3.0 — Phase 3 Operation-Aware Hybrid Synchronization\n";
     print_lock_catalog();
 
-    const opallock::PartitionedBPlusTree rw_tree(
-        opallock::PartitionedBPlusTreeConfig{.lock_mode = opallock::LockMode::PessimisticRW}
-    );
     const opallock::PartitionedBPlusTree opal_tree(
         opallock::PartitionedBPlusTreeConfig{.lock_mode = opallock::LockMode::OpalHybrid}
     );
-    std::cout << "PartitionedBPlusTree baseline status (pessimistic_rw/optimistic_version/mcs_exclusive): "
-              << opallock::to_string(rw_tree.implementation_status()) << '\n';
-    std::cout << "PartitionedBPlusTree OPAL hybrid status (reserved for Phase 3): "
+    const opallock::PartitionedBPlusTree adaptive_tree(
+        opallock::PartitionedBPlusTreeConfig{.lock_mode = opallock::LockMode::AdaptiveExtension}
+    );
+    std::cout << "PartitionedBPlusTree OPAL-inspired hybrid status: "
               << opallock::to_string(opal_tree.implementation_status()) << '\n';
+    std::cout << "PartitionedBPlusTree AdaptiveExtension status (Original Extension): "
+              << opallock::to_string(adaptive_tree.implementation_status()) << '\n';
 
     if (!config_path.empty()) {
         const auto loaded = opallock::load_experiment_config_yaml(config_path);
@@ -147,6 +147,6 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    std::cout << "\nNote: OPAL hybrid synchronization (Phase 3) and YCSB benchmark sweep (Phase 4) are pending.\n";
+    std::cout << "\nNote: YCSB benchmark sweep and CSV plotting are reserved for Phases 4-5.\n";
     return 0;
 }

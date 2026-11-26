@@ -2,8 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     OpalLockBench
-    VERSION 0.2.0
-    DESCRIPTION "OpalLock-Bench: Operation-Aware Hybrid Locking Research Benchmark (Phase 2)"
+    VERSION 0.3.0
+    DESCRIPTION "OpalLock-Bench: Operation-Aware Hybrid Locking Research Benchmark (Phase 3)"
     LANGUAGES CXX
 )
 
@@ -71,7 +71,7 @@ else()
 endif()
 
 # Core shared library: common types, YAML experiment loader, metric instrumentation,
-# synchronization baselines, and partitioned concurrent B+ Tree.
+# baseline locks, OPAL-inspired hybrid lock, adaptive controller, and B+ Tree.
 add_library(opallock_common STATIC
     src/common/types.cpp
     src/common/workload_config.cpp
@@ -79,6 +79,9 @@ add_library(opallock_common STATIC
     src/locks/rw_lock.cpp
     src/locks/versioned_lock.cpp
     src/locks/mcs_lock.cpp
+    src/locks/update_batcher.cpp
+    src/locks/adaptive_controller.cpp
+    src/locks/opal_hybrid_lock.cpp
     src/index/bplus_tree.cpp
 )
 target_include_directories(opallock_common
@@ -101,7 +104,7 @@ target_link_libraries(opallock_bench
         opallock_warnings
 )
 
-# CTest integration and Phase 1 + Phase 2 test suites.
+# CTest integration and Phase 1-3 test suites.
 include(CTest)
 if(BUILD_TESTING)
     add_executable(opallock_foundation_tests
@@ -144,6 +147,15 @@ if(BUILD_TESTING)
             opallock_warnings
     )
 
+    add_executable(opallock_hybrid_sync_tests
+        tests/hybrid_sync_tests.cpp
+    )
+    target_link_libraries(opallock_hybrid_sync_tests
+        PRIVATE
+            opallock_common
+            opallock_warnings
+    )
+
     add_test(
         NAME OpalLock.FoundationTests
         COMMAND opallock_foundation_tests --config "${CMAKE_CURRENT_SOURCE_DIR}/config/experiments.yaml"
@@ -159,6 +171,10 @@ if(BUILD_TESTING)
     add_test(
         NAME OpalLock.ConcurrentIndexTests
         COMMAND opallock_concurrent_index_tests
+    )
+    add_test(
+        NAME OpalLock.HybridSyncTests
+        COMMAND opallock_hybrid_sync_tests
     )
     add_test(
         NAME OpalLock.CliStartupAndConfigValidation

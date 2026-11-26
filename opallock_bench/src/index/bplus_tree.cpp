@@ -21,6 +21,12 @@ inline constexpr std::size_t kMaxTraversalDepth = 64;
     return delta > 0 ? static_cast<std::uint64_t>(delta) : 0ULL;
 }
 
+struct SplitCounters {
+    std::uint64_t leaf_splits{0};
+    std::uint64_t internal_splits{0};
+    std::uint64_t root_splits{0};
+};
+
 }  // namespace
 
 struct PartitionedBPlusTree::NodeBase {
@@ -56,6 +62,7 @@ struct alignas(kCacheLineBytes) PartitionedBPlusTree::Partition {
     RwLock rw_lock{};
     VersionedLock versioned_lock{};
     McsLock mcs_lock{};
+    OpalHybridLock opal_lock;
 
     std::atomic<NodeBase*> root{nullptr};
     std::atomic<std::size_t> key_count{0};
@@ -64,6 +71,9 @@ struct alignas(kCacheLineBytes) PartitionedBPlusTree::Partition {
     std::atomic<std::size_t> internal_count{0};
 
     std::vector<std::unique_ptr<NodeBase>> arena;
+
+    explicit Partition(BatcherConfig batch_cfg)
+        : opal_lock(batch_cfg, this) {}
 
     LeafNode* allocate_leaf(std::size_t leaf_capacity) {
         auto node = std::make_unique<LeafNode>(leaf_capacity);
@@ -234,12 +244,53 @@ void scan_locked_partition(
     return IndexStatus::NotFound;
 }
 
-[[nodiscard]] IndexStatus insert_in_locked_partition(
+/// Attempt non-structural leaf insert without acquiring the MCS SMO lock.
+/// Returns `RetryExhausted` when the leaf is already full and requires a split.
+[[nodiscard]] IndexStatus try_insert_without_split(
     PartitionedBPlusTree::Partition& part,
     Key key,
     Value value,
     std::size_t leaf_cap,
     std::size_t internal_cap
+) noexcept {
+    NodeBase* cur = part.root.load(std::memory_order_acquire);
+    while (cur != nullptr && !cur->is_leaf) {
+        const auto* internal = static_cast<const InternalNode*>(cur);
+        const std::size_t idx = find_child_index(internal, key, internal_cap);
+        cur = internal->children[idx].load(std::memory_order_acquire);
+    }
+    auto* leaf = static_cast<LeafNode*>(cur);
+    if (leaf == nullptr) {
+        return IndexStatus::InvalidArgument;
+    }
+
+    const std::size_t cnt = leaf->count.load(std::memory_order_relaxed);
+    const std::size_t pos = lower_bound_leaf(leaf, key, leaf_cap);
+    if (pos < cnt && leaf->keys[pos].load(std::memory_order_relaxed) == key) {
+        return IndexStatus::AlreadyExists;
+    }
+    if (cnt >= leaf_cap) {
+        return IndexStatus::RetryExhausted;  // Needs SMO split escalation.
+    }
+
+    for (std::size_t i = cnt; i > pos; --i) {
+        leaf->keys[i].store(leaf->keys[i - 1].load(std::memory_order_relaxed), std::memory_order_release);
+        leaf->values[i].store(leaf->values[i - 1].load(std::memory_order_relaxed), std::memory_order_release);
+    }
+    leaf->keys[pos].store(key, std::memory_order_release);
+    leaf->values[pos].store(value, std::memory_order_release);
+    leaf->count.store(static_cast<std::uint32_t>(cnt + 1), std::memory_order_release);
+    part.key_count.store(part.key_count.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    return IndexStatus::Ok;
+}
+
+[[nodiscard]] IndexStatus insert_in_locked_partition(
+    PartitionedBPlusTree::Partition& part,
+    Key key,
+    Value value,
+    std::size_t leaf_cap,
+    std::size_t internal_cap,
+    SplitCounters* splits_out = nullptr
 ) {
     std::array<PathFrame, kMaxTraversalDepth> path{};
     std::size_t depth = 0;
@@ -270,6 +321,9 @@ void scan_locked_partition(
     }
 
     // Leaf overflow: split (leaf_cap + 1) entries into [0..mid-1] and [mid..new_cnt-1].
+    if (splits_out != nullptr) {
+        ++splits_out->leaf_splits;
+    }
     const std::size_t mid = new_cnt / 2;
     const std::size_t right_cnt = new_cnt - mid;
     LeafNode* right_leaf = part.allocate_leaf(leaf_cap);
@@ -287,7 +341,6 @@ void scan_locked_partition(
     NodeBase* right_child = right_leaf;
     NodeBase* left_child = leaf;
 
-    // Propagate splits upward along the stack path.
     while (depth > 0) {
         --depth;
         InternalNode* parent = path[depth].node;
@@ -310,7 +363,9 @@ void scan_locked_partition(
             return IndexStatus::Ok;
         }
 
-        // Internal node overflow: push middle separator up rather than copying it.
+        if (splits_out != nullptr) {
+            ++splits_out->internal_splits;
+        }
         const std::size_t p_mid = p_new_cnt / 2;
         const Key up_key = parent->keys[p_mid].load(std::memory_order_relaxed);
         const std::size_t p_right_cnt = p_new_cnt - p_mid - 1;
@@ -337,6 +392,9 @@ void scan_locked_partition(
     }
 
     // Root split: create new internal root.
+    if (splits_out != nullptr) {
+        ++splits_out->root_splits;
+    }
     InternalNode* new_root = part.allocate_internal(internal_cap);
     new_root->keys[0].store(promoted_key, std::memory_order_release);
     new_root->children[0].store(left_child, std::memory_order_release);
@@ -347,10 +405,253 @@ void scan_locked_partition(
     return IndexStatus::Ok;
 }
 
+struct OpalUpdateContext {
+    Key key{0};
+    Value new_value{0};
+    std::size_t leaf_cap{64};
+    std::size_t internal_cap{64};
+    IndexStatus result{IndexStatus::NotFound};
+};
+
+void apply_opal_update_fn(void* node_payload, void* task_context) noexcept {
+    auto* part = static_cast<PartitionedBPlusTree::Partition*>(node_payload);
+    auto* ctx = static_cast<OpalUpdateContext*>(task_context);
+    if (part == nullptr || ctx == nullptr) {
+        return;
+    }
+    ctx->result = update_in_locked_partition(*part, ctx->key, ctx->new_value, ctx->leaf_cap, ctx->internal_cap);
+}
+
+template <typename LockT>
+[[nodiscard]] IndexStatus get_optimistic_with_lock(
+    const PartitionedBPlusTree::Partition& part,
+    const LockT& lock,
+    Key key,
+    Value& value_out,
+    std::size_t leaf_cap,
+    std::size_t internal_cap,
+    std::uint32_t max_retries,
+    bool measure_wait,
+    AlignedThreadMetricsSlot& slot
+) {
+    for (std::uint32_t attempt = 0; attempt <= max_retries; ++attempt) {
+        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_attempts, 1ULL);
+        if (attempt > 0) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_retries, 1ULL);
+            cpu_relax();
+        }
+
+        const auto token_opt = lock.try_begin_read();
+        if (!token_opt.has_value()) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
+            continue;
+        }
+        const VersionToken token = *token_opt;
+
+        const NodeBase* cur = part.root.load(std::memory_order_acquire);
+        std::size_t depth = 0;
+        bool aborted = false;
+
+        while (cur != nullptr && !cur->is_leaf) {
+            if (depth >= kMaxTraversalDepth) {
+                aborted = true;
+                break;
+            }
+            const auto* internal = static_cast<const InternalNode*>(cur);
+            const std::size_t idx = find_child_index(internal, key, internal_cap);
+            const NodeBase* next = internal->children[idx].load(std::memory_order_acquire);
+            if (!lock.validate_read(token) || next == nullptr) {
+                aborted = true;
+                break;
+            }
+            cur = next;
+            ++depth;
+        }
+
+        if (aborted || cur == nullptr || !cur->is_leaf) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
+            continue;
+        }
+
+        const auto* leaf = static_cast<const LeafNode*>(cur);
+        const std::size_t cnt = std::min<std::size_t>(
+            leaf->count.load(std::memory_order_acquire),
+            leaf_cap
+        );
+        const std::size_t pos = lower_bound_leaf(leaf, key, leaf_cap);
+
+        bool found = false;
+        Value candidate_val = 0;
+        if (pos < cnt && leaf->keys[pos].load(std::memory_order_acquire) == key) {
+            found = true;
+            candidate_val = leaf->values[pos].load(std::memory_order_acquire);
+        }
+
+        if (!lock.validate_read(token)) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
+            continue;
+        }
+
+        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_succeeded, 1ULL);
+        value_out = found ? candidate_val : 0;
+        return found ? IndexStatus::Ok : IndexStatus::NotFound;
+    }
+
+    AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_fallbacks, 1ULL);
+    const auto start = measure_wait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    typename LockT::FallbackReadGuard fallback_guard(lock);
+    if (measure_wait) {
+        AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, elapsed_ns_since(start));
+        AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
+    }
+    return get_in_locked_partition(part, key, value_out, leaf_cap, internal_cap);
+}
+
+template <typename LockT, typename GetLockFn>
+[[nodiscard]] IndexStatus range_scan_optimistic_with_lock(
+    const std::vector<std::unique_ptr<PartitionedBPlusTree::Partition>>& partitions,
+    GetLockFn get_lock,
+    std::size_t start_part,
+    Key start_key,
+    std::size_t scan_count,
+    std::size_t leaf_cap,
+    std::size_t internal_cap,
+    std::uint32_t max_retries,
+    bool measure_wait,
+    AlignedThreadMetricsSlot& slot,
+    std::vector<KeyValue>& results_out
+) {
+    struct TouchedPartition {
+        std::size_t part_idx;
+        VersionToken token;
+    };
+
+    std::vector<TouchedPartition> touched;
+    std::vector<KeyValue> scratch;
+    scratch.reserve(scan_count);
+
+    for (std::uint32_t attempt = 0; attempt <= max_retries; ++attempt) {
+        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_attempts, 1ULL);
+        if (attempt > 0) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_retries, 1ULL);
+            cpu_relax();
+        }
+
+        scratch.clear();
+        touched.clear();
+        bool aborted = false;
+
+        for (std::size_t p = start_part; p < partitions.size() && scratch.size() < scan_count; ++p) {
+            const auto& part = *partitions[p];
+            const LockT& lock = get_lock(part);
+            const auto token_opt = lock.try_begin_read();
+            if (!token_opt.has_value()) {
+                aborted = true;
+                break;
+            }
+            const VersionToken token = *token_opt;
+            touched.push_back(TouchedPartition{.part_idx = p, .token = token});
+
+            const NodeBase* cur = part.root.load(std::memory_order_acquire);
+            std::size_t depth = 0;
+            while (cur != nullptr && !cur->is_leaf) {
+                if (depth >= kMaxTraversalDepth) {
+                    aborted = true;
+                    break;
+                }
+                const auto* internal = static_cast<const InternalNode*>(cur);
+                const std::size_t idx = find_child_index(internal, start_key, internal_cap);
+                const NodeBase* next = internal->children[idx].load(std::memory_order_acquire);
+                if (!lock.validate_read(token) || next == nullptr) {
+                    aborted = true;
+                    break;
+                }
+                cur = next;
+                ++depth;
+            }
+            if (aborted || cur == nullptr || !cur->is_leaf) {
+                aborted = true;
+                break;
+            }
+
+            const auto* leaf = static_cast<const LeafNode*>(cur);
+            std::size_t pos = lower_bound_leaf(leaf, start_key, leaf_cap);
+            std::size_t leaf_hops = 0;
+            const std::size_t max_hops = part.leaf_count.load(std::memory_order_acquire) + 4;
+
+            while (leaf != nullptr && scratch.size() < scan_count) {
+                if (leaf_hops++ > max_hops) {
+                    aborted = true;
+                    break;
+                }
+                const std::size_t cnt = std::min<std::size_t>(
+                    leaf->count.load(std::memory_order_acquire),
+                    leaf_cap
+                );
+                while (pos < cnt && scratch.size() < scan_count) {
+                    const Key k = leaf->keys[pos].load(std::memory_order_acquire);
+                    const Value v = leaf->values[pos].load(std::memory_order_acquire);
+                    if (k >= start_key) {
+                        scratch.push_back(KeyValue{.key = k, .value = v});
+                    }
+                    ++pos;
+                }
+                const LeafNode* next = leaf->next_leaf.load(std::memory_order_acquire);
+                if (!lock.validate_read(token)) {
+                    aborted = true;
+                    break;
+                }
+                leaf = next;
+                pos = 0;
+            }
+            if (aborted) {
+                break;
+            }
+        }
+
+        if (!aborted) {
+            for (const auto& tp : touched) {
+                if (!get_lock(*partitions[tp.part_idx]).validate_read(tp.token)) {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+
+        if (!aborted) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_succeeded, 1ULL);
+            results_out = std::move(scratch);
+            return IndexStatus::Ok;
+        }
+        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
+    }
+
+    AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_fallbacks, 1ULL);
+    results_out.clear();
+    std::deque<typename LockT::FallbackReadGuard> fallback_guards;
+    for (std::size_t p = start_part; p < partitions.size() && results_out.size() < scan_count; ++p) {
+        const auto start = measure_wait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        fallback_guards.emplace_back(get_lock(*partitions[p]));
+        if (measure_wait) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, elapsed_ns_since(start));
+            AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
+        }
+        scan_locked_partition(*partitions[p], start_key, scan_count, leaf_cap, internal_cap, results_out);
+    }
+    return IndexStatus::Ok;
+}
+
 }  // namespace
 
 PartitionedBPlusTree::PartitionedBPlusTree(PartitionedBPlusTreeConfig config)
-    : config_(config) {
+    : config_(config),
+      adaptive_controller_([&]() {
+          AdaptiveControllerConfig ac = config_.adaptive_config;
+          if (config_.lock_mode == LockMode::AdaptiveExtension) {
+              ac.enabled = true;
+          }
+          return ac;
+      }()) {
     if (!config_.is_valid()) {
         throw std::invalid_argument("Invalid PartitionedBPlusTreeConfig parameters");
     }
@@ -359,9 +660,14 @@ PartitionedBPlusTree::PartitionedBPlusTree(PartitionedBPlusTreeConfig config)
     const Key parts = static_cast<Key>(config_.partition_count);
     partition_span_ = std::max<Key>(1ULL, total_space / parts);
 
+    const BatcherConfig batch_cfg{
+        .capacity = config_.opal_batch_capacity,
+        .max_batch_size = config_.opal_max_batch_size,
+    };
+
     partitions_.reserve(config_.partition_count);
     for (std::size_t i = 0; i < config_.partition_count; ++i) {
-        auto part = std::make_unique<Partition>();
+        auto part = std::make_unique<Partition>(batch_cfg);
         LeafNode* empty_root = part->allocate_leaf(config_.leaf_capacity);
         part->root.store(empty_root, std::memory_order_release);
         part->tree_height.store(1, std::memory_order_release);
@@ -369,17 +675,22 @@ PartitionedBPlusTree::PartitionedBPlusTree(PartitionedBPlusTreeConfig config)
     }
 }
 
-PartitionedBPlusTree::~PartitionedBPlusTree() = default;
+PartitionedBPlusTree::~PartitionedBPlusTree() {
+    for (auto& part : partitions_) {
+        if (part) {
+            part->opal_lock.shutdown();
+        }
+    }
+}
 
 ImplementationStatus PartitionedBPlusTree::implementation_status() const noexcept {
     switch (config_.lock_mode) {
         case LockMode::PessimisticRW:
         case LockMode::OptimisticVersion:
         case LockMode::McsExclusive:
-            return ImplementationStatus::Implemented;
         case LockMode::OpalHybrid:
         case LockMode::AdaptiveExtension:
-            return ImplementationStatus::StubOnly;
+            return ImplementationStatus::Implemented;
     }
     return ImplementationStatus::StubOnly;
 }
@@ -390,53 +701,95 @@ std::size_t PartitionedBPlusTree::partition_for_key(Key key) const noexcept {
     return static_cast<std::size_t>(std::min(raw, last));
 }
 
-IndexStatus PartitionedBPlusTree::get(Key key, Value& value_out) const {
-    if (implementation_status() != ImplementationStatus::Implemented) {
-        value_out = 0;
-        return IndexStatus::NotImplemented;
+void PartitionedBPlusTree::maybe_step_adaptive_controller() const {
+    if (!adaptive_controller_.is_enabled()) {
+        return;
+    }
+    const std::uint64_t interval =
+        std::max<std::uint64_t>(1ULL, adaptive_controller_.config().evaluation_interval_ops);
+    const std::uint64_t ops = adaptive_op_counter_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    if ((ops % interval) != 0ULL) {
+        return;
+    }
+    if (adaptive_eval_in_progress_.exchange(true, std::memory_order_acq_rel)) {
+        return;
     }
 
+    const IndexMetricsSnapshot curr = metrics_.snapshot();
+    std::size_t total_depth = 0;
+    std::size_t total_cap = 0;
+    for (const auto& part : partitions_) {
+        total_depth += part->opal_lock.queue_depth();
+        total_cap += part->opal_lock.queue_capacity();
+    }
+    const AdaptiveObservation obs = AdaptivePhaseController::compute_observation(
+        adaptive_prev_snapshot_,
+        curr,
+        total_depth,
+        total_cap
+    );
+    adaptive_prev_snapshot_ = curr;
+    (void)adaptive_controller_.evaluate(obs);
+    adaptive_eval_in_progress_.store(false, std::memory_order_release);
+}
+
+AdaptivePolicy PartitionedBPlusTree::adaptive_policy() const noexcept {
+    return adaptive_controller_.current_policy_fast();
+}
+
+IndexStatus PartitionedBPlusTree::get(Key key, Value& value_out) const {
     auto& slot = metrics_.local_slot();
     AlignedThreadMetricsSlot::add_relaxed(slot.read_operations, 1ULL);
 
     Partition& part = *partitions_[partition_for_key(key)];
+    IndexStatus st = IndexStatus::NotImplemented;
     switch (config_.lock_mode) {
         case LockMode::PessimisticRW:
-            return get_rw(part, key, value_out);
+            st = get_rw(part, key, value_out);
+            break;
         case LockMode::OptimisticVersion:
-            return get_optimistic(part, key, value_out);
+            st = get_optimistic(part, key, value_out);
+            break;
         case LockMode::McsExclusive:
-            return get_mcs(part, key, value_out);
+            st = get_mcs(part, key, value_out);
+            break;
         case LockMode::OpalHybrid:
         case LockMode::AdaptiveExtension:
+            st = get_opal(part, key, value_out);
             break;
     }
-    value_out = 0;
-    return IndexStatus::NotImplemented;
+    maybe_step_adaptive_controller();
+    return st;
 }
 
 IndexStatus PartitionedBPlusTree::update(Key key, Value new_value) {
-    if (implementation_status() != ImplementationStatus::Implemented) {
-        return IndexStatus::NotImplemented;
-    }
-
     auto& slot = metrics_.local_slot();
     AlignedThreadMetricsSlot::add_relaxed(slot.write_operations, 1ULL);
 
     Partition& part = *partitions_[partition_for_key(key)];
-    return update_in_partition(part, key, new_value);
+    IndexStatus st = IndexStatus::NotImplemented;
+    if (config_.lock_mode == LockMode::OpalHybrid || config_.lock_mode == LockMode::AdaptiveExtension) {
+        st = update_opal(part, key, new_value);
+    } else {
+        st = update_in_partition(part, key, new_value);
+    }
+    maybe_step_adaptive_controller();
+    return st;
 }
 
 IndexStatus PartitionedBPlusTree::insert(Key key, Value value) {
-    if (implementation_status() != ImplementationStatus::Implemented) {
-        return IndexStatus::NotImplemented;
-    }
-
     auto& slot = metrics_.local_slot();
     AlignedThreadMetricsSlot::add_relaxed(slot.write_operations, 1ULL);
 
     Partition& part = *partitions_[partition_for_key(key)];
-    return insert_in_partition(part, key, value);
+    IndexStatus st = IndexStatus::NotImplemented;
+    if (config_.lock_mode == LockMode::OpalHybrid || config_.lock_mode == LockMode::AdaptiveExtension) {
+        st = insert_opal(part, key, value);
+    } else {
+        st = insert_in_partition(part, key, value);
+    }
+    maybe_step_adaptive_controller();
+    return st;
 }
 
 IndexStatus PartitionedBPlusTree::range_scan(
@@ -445,9 +798,6 @@ IndexStatus PartitionedBPlusTree::range_scan(
     std::vector<KeyValue>& results_out
 ) const {
     results_out.clear();
-    if (implementation_status() != ImplementationStatus::Implemented) {
-        return IndexStatus::NotImplemented;
-    }
 
     auto& slot = metrics_.local_slot();
     AlignedThreadMetricsSlot::add_relaxed(slot.read_operations, 1ULL);
@@ -458,25 +808,27 @@ IndexStatus PartitionedBPlusTree::range_scan(
 
     results_out.reserve(scan_count);
     const std::size_t start_part = partition_for_key(start_key);
+    IndexStatus st = IndexStatus::NotImplemented;
     switch (config_.lock_mode) {
         case LockMode::PessimisticRW:
-            return range_scan_rw(start_part, start_key, scan_count, results_out);
+            st = range_scan_rw(start_part, start_key, scan_count, results_out);
+            break;
         case LockMode::OptimisticVersion:
-            return range_scan_optimistic(start_part, start_key, scan_count, results_out);
+            st = range_scan_optimistic(start_part, start_key, scan_count, results_out);
+            break;
         case LockMode::McsExclusive:
-            return range_scan_mcs(start_part, start_key, scan_count, results_out);
+            st = range_scan_mcs(start_part, start_key, scan_count, results_out);
+            break;
         case LockMode::OpalHybrid:
         case LockMode::AdaptiveExtension:
+            st = range_scan_opal(start_part, start_key, scan_count, results_out);
             break;
     }
-    return IndexStatus::NotImplemented;
+    maybe_step_adaptive_controller();
+    return st;
 }
 
 IndexStatus PartitionedBPlusTree::bulk_load(std::span<const KeyValue> sorted_entries) {
-    if (implementation_status() != ImplementationStatus::Implemented) {
-        return IndexStatus::NotImplemented;
-    }
-
     for (std::size_t i = 1; i < sorted_entries.size(); ++i) {
         if (sorted_entries[i].key <= sorted_entries[i - 1].key) {
             return IndexStatus::InvalidArgument;
@@ -488,6 +840,7 @@ IndexStatus PartitionedBPlusTree::bulk_load(std::span<const KeyValue> sorted_ent
     std::deque<VersionedLock::WriteGuard> ver_guards;
     std::deque<McsQNode> mcs_nodes;
     std::deque<McsLock::McsGuard> mcs_guards;
+    std::deque<OpalHybridLock::SmoGuard> opal_guards;
 
     for (auto& part_ptr : partitions_) {
         switch (config_.lock_mode) {
@@ -503,7 +856,10 @@ IndexStatus PartitionedBPlusTree::bulk_load(std::span<const KeyValue> sorted_ent
                 break;
             case LockMode::OpalHybrid:
             case LockMode::AdaptiveExtension:
-                return IndexStatus::NotImplemented;
+                (void)part_ptr->opal_lock.flush_pending_updates();
+                mcs_nodes.emplace_back();
+                opal_guards.emplace_back(part_ptr->opal_lock, mcs_nodes.back());
+                break;
         }
     }
 
@@ -546,80 +902,35 @@ IndexStatus PartitionedBPlusTree::get_mcs(Partition& part, Key key, Value& value
 
 IndexStatus PartitionedBPlusTree::get_optimistic(Partition& part, Key key, Value& value_out) const {
     auto& slot = metrics_.local_slot();
-    const std::uint32_t max_retries = config_.optimistic_max_retries;
+    return get_optimistic_with_lock(
+        part,
+        part.versioned_lock,
+        key,
+        value_out,
+        config_.leaf_capacity,
+        config_.internal_capacity,
+        config_.optimistic_max_retries,
+        config_.measure_lock_wait_time,
+        slot
+    );
+}
 
-    for (std::uint32_t attempt = 0; attempt <= max_retries; ++attempt) {
-        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_attempts, 1ULL);
-        if (attempt > 0) {
-            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_retries, 1ULL);
-            cpu_relax();
-        }
-
-        const auto token_opt = part.versioned_lock.try_begin_read();
-        if (!token_opt.has_value()) {
-            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
-            continue;
-        }
-        const VersionToken token = *token_opt;
-
-        const NodeBase* cur = part.root.load(std::memory_order_acquire);
-        std::size_t depth = 0;
-        bool aborted = false;
-
-        while (cur != nullptr && !cur->is_leaf) {
-            if (depth >= kMaxTraversalDepth) {
-                aborted = true;
-                break;
-            }
-            const auto* internal = static_cast<const InternalNode*>(cur);
-            const std::size_t idx = find_child_index(internal, key, config_.internal_capacity);
-            const NodeBase* next = internal->children[idx].load(std::memory_order_acquire);
-            if (!part.versioned_lock.validate_read(token) || next == nullptr) {
-                aborted = true;
-                break;
-            }
-            cur = next;
-            ++depth;
-        }
-
-        if (aborted || cur == nullptr || !cur->is_leaf) {
-            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
-            continue;
-        }
-
-        const auto* leaf = static_cast<const LeafNode*>(cur);
-        const std::size_t cnt = std::min<std::size_t>(
-            leaf->count.load(std::memory_order_acquire),
-            config_.leaf_capacity
-        );
-        const std::size_t pos = lower_bound_leaf(leaf, key, config_.leaf_capacity);
-
-        bool found = false;
-        Value candidate_val = 0;
-        if (pos < cnt && leaf->keys[pos].load(std::memory_order_acquire) == key) {
-            found = true;
-            candidate_val = leaf->values[pos].load(std::memory_order_acquire);
-        }
-
-        if (!part.versioned_lock.validate_read(token)) {
-            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
-            continue;
-        }
-
-        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_succeeded, 1ULL);
-        value_out = found ? candidate_val : 0;
-        return found ? IndexStatus::Ok : IndexStatus::NotFound;
-    }
-
-    // Fallback to shared lock on retry exhaustion to ensure progress and prevent stale reads.
-    AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_fallbacks, 1ULL);
-    const auto start = config_.measure_lock_wait_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    VersionedLock::FallbackReadGuard fallback_guard(part.versioned_lock);
-    if (config_.measure_lock_wait_time) {
-        AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, elapsed_ns_since(start));
-        AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
-    }
-    return get_in_locked_partition(part, key, value_out, config_.leaf_capacity, config_.internal_capacity);
+IndexStatus PartitionedBPlusTree::get_opal(Partition& part, Key key, Value& value_out) const {
+    auto& slot = metrics_.local_slot();
+    const std::uint32_t max_retries = adaptive_controller_.is_enabled()
+        ? adaptive_controller_.current_policy_fast().optimistic_max_retries
+        : config_.optimistic_max_retries;
+    return get_optimistic_with_lock(
+        part,
+        part.opal_lock,
+        key,
+        value_out,
+        config_.leaf_capacity,
+        config_.internal_capacity,
+        max_retries,
+        config_.measure_lock_wait_time,
+        slot
+    );
 }
 
 IndexStatus PartitionedBPlusTree::update_in_partition(Partition& part, Key key, Value new_value) {
@@ -656,14 +967,72 @@ IndexStatus PartitionedBPlusTree::update_in_partition(Partition& part, Key key, 
         }
         case LockMode::OpalHybrid:
         case LockMode::AdaptiveExtension:
-            break;
+            return update_opal(part, key, new_value);
     }
     return IndexStatus::NotImplemented;
+}
+
+IndexStatus PartitionedBPlusTree::update_opal(Partition& part, Key key, Value new_value) {
+    auto& slot = metrics_.local_slot();
+
+    OpalUpdateContext ctx{
+        .key = key,
+        .new_value = new_value,
+        .leaf_cap = config_.leaf_capacity,
+        .internal_cap = config_.internal_capacity,
+        .result = IndexStatus::NotFound,
+    };
+
+    const UpdateBatchTask task{
+        .apply_fn = &apply_opal_update_fn,
+        .context = &ctx,
+        .target_key = key,
+        .new_value = new_value,
+    };
+
+    std::size_t batch_limit = config_.opal_max_batch_size;
+    std::uint32_t backpressure = 0;
+    if (adaptive_controller_.is_enabled()) {
+        const AdaptivePolicy policy = adaptive_controller_.current_policy_fast();
+        batch_limit = policy.target_batch_size;
+        backpressure = policy.backpressure_spins;
+    }
+
+    AlignedThreadMetricsSlot::add_relaxed(slot.updates_submitted, 1ULL);
+    BatchFlushTelemetry telemetry{};
+    const bool ok = part.opal_lock.submit_update_and_wait(
+        task,
+        batch_limit,
+        backpressure,
+        &telemetry,
+        config_.measure_lock_wait_time
+    );
+
+    if (telemetry.formed_batch) {
+        AlignedThreadMetricsSlot::add_relaxed(slot.batches_formed, 1ULL);
+        AlignedThreadMetricsSlot::add_relaxed(slot.updates_processed, telemetry.batch_size);
+        AlignedThreadMetricsSlot::record_max_relaxed(slot.max_batch_size, telemetry.batch_size);
+        if (config_.measure_lock_wait_time) {
+            AlignedThreadMetricsSlot::add_relaxed(slot.batch_processing_ns, telemetry.processing_ns);
+            AlignedThreadMetricsSlot::add_relaxed(slot.batch_processing_samples, 1ULL);
+        }
+    }
+    if (config_.measure_lock_wait_time) {
+        AlignedThreadMetricsSlot::add_relaxed(slot.batch_queue_wait_ns, telemetry.queue_wait_ns);
+        AlignedThreadMetricsSlot::add_relaxed(slot.batch_queue_wait_samples, 1ULL);
+    }
+
+    if (!ok) {
+        return IndexStatus::InvalidArgument;
+    }
+    return ctx.result;
 }
 
 IndexStatus PartitionedBPlusTree::insert_in_partition(Partition& part, Key key, Value value) {
     auto& slot = metrics_.local_slot();
     const auto start = config_.measure_lock_wait_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    SplitCounters splits{};
+    IndexStatus st = IndexStatus::NotImplemented;
 
     switch (config_.lock_mode) {
         case LockMode::PessimisticRW: {
@@ -673,7 +1042,8 @@ IndexStatus PartitionedBPlusTree::insert_in_partition(Partition& part, Key key, 
                 AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, elapsed_ns_since(start));
                 AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
             }
-            return insert_in_locked_partition(part, key, value, config_.leaf_capacity, config_.internal_capacity);
+            st = insert_in_locked_partition(part, key, value, config_.leaf_capacity, config_.internal_capacity, &splits);
+            break;
         }
         case LockMode::OptimisticVersion: {
             VersionedLock::WriteGuard guard(part.versioned_lock);
@@ -681,7 +1051,8 @@ IndexStatus PartitionedBPlusTree::insert_in_partition(Partition& part, Key key, 
                 AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, elapsed_ns_since(start));
                 AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
             }
-            return insert_in_locked_partition(part, key, value, config_.leaf_capacity, config_.internal_capacity);
+            st = insert_in_locked_partition(part, key, value, config_.leaf_capacity, config_.internal_capacity, &splits);
+            break;
         }
         case LockMode::McsExclusive: {
             McsQNode qnode;
@@ -691,13 +1062,55 @@ IndexStatus PartitionedBPlusTree::insert_in_partition(Partition& part, Key key, 
                 AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, elapsed_ns_since(start));
                 AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
             }
-            return insert_in_locked_partition(part, key, value, config_.leaf_capacity, config_.internal_capacity);
+            st = insert_in_locked_partition(part, key, value, config_.leaf_capacity, config_.internal_capacity, &splits);
+            break;
         }
         case LockMode::OpalHybrid:
         case LockMode::AdaptiveExtension:
-            break;
+            return insert_opal(part, key, value);
     }
-    return IndexStatus::NotImplemented;
+
+    if (splits.leaf_splits > 0) AlignedThreadMetricsSlot::add_relaxed(slot.leaf_splits, splits.leaf_splits);
+    if (splits.internal_splits > 0) AlignedThreadMetricsSlot::add_relaxed(slot.internal_splits, splits.internal_splits);
+    if (splits.root_splits > 0) AlignedThreadMetricsSlot::add_relaxed(slot.root_splits, splits.root_splits);
+    return st;
+}
+
+IndexStatus PartitionedBPlusTree::insert_opal(Partition& part, Key key, Value value) {
+    auto& slot = metrics_.local_slot();
+
+    // Fast non-SMO path: if the target leaf has spare capacity, insert without
+    // acquiring the MCS structural modification queue lock.
+    {
+        OpalHybridLock::NonSmoWriteGuard non_smo_guard(part.opal_lock);
+        const IndexStatus fast_status =
+            try_insert_without_split(part, key, value, config_.leaf_capacity, config_.internal_capacity);
+        if (fast_status != IndexStatus::RetryExhausted) {
+            return fast_status;
+        }
+    }
+
+    // Overflow requires structural modification: escalate to FIFO MCS SmoGuard.
+    McsQNode qnode;
+    const auto wait_start = config_.measure_lock_wait_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    OpalHybridLock::SmoGuard smo_guard(part.opal_lock, qnode);
+    AlignedThreadMetricsSlot::add_relaxed(slot.mcs_acquisitions, 1ULL);
+    if (config_.measure_lock_wait_time) {
+        const std::uint64_t wait_ns = elapsed_ns_since(wait_start);
+        AlignedThreadMetricsSlot::add_relaxed(slot.mcs_wait_ns, wait_ns);
+        AlignedThreadMetricsSlot::add_relaxed(slot.mcs_wait_samples, 1ULL);
+        AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, wait_ns);
+        AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
+    }
+
+    SplitCounters splits{};
+    const IndexStatus st = insert_in_locked_partition(
+        part, key, value, config_.leaf_capacity, config_.internal_capacity, &splits
+    );
+    if (splits.leaf_splits > 0) AlignedThreadMetricsSlot::add_relaxed(slot.leaf_splits, splits.leaf_splits);
+    if (splits.internal_splits > 0) AlignedThreadMetricsSlot::add_relaxed(slot.internal_splits, splits.internal_splits);
+    if (splits.root_splits > 0) AlignedThreadMetricsSlot::add_relaxed(slot.root_splits, splits.root_splits);
+    return st;
 }
 
 IndexStatus PartitionedBPlusTree::range_scan_rw(
@@ -709,8 +1122,6 @@ IndexStatus PartitionedBPlusTree::range_scan_rw(
     auto& slot = metrics_.local_slot();
     std::deque<RwLock::SharedGuard> guards;
 
-    // Acquire partition locks in strictly ascending partition order to prevent deadlocks
-    // while maintaining a consistent multi-partition snapshot.
     for (std::size_t p = start_part; p < partitions_.size() && results_out.size() < scan_count; ++p) {
         const auto start = config_.measure_lock_wait_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         guards.emplace_back(partitions_[p]->rw_lock);
@@ -769,134 +1180,44 @@ IndexStatus PartitionedBPlusTree::range_scan_optimistic(
     std::vector<KeyValue>& results_out
 ) const {
     auto& slot = metrics_.local_slot();
-    const std::uint32_t max_retries = config_.optimistic_max_retries;
+    return range_scan_optimistic_with_lock<VersionedLock>(
+        partitions_,
+        [](const Partition& part) -> const VersionedLock& { return part.versioned_lock; },
+        start_part,
+        start_key,
+        scan_count,
+        config_.leaf_capacity,
+        config_.internal_capacity,
+        config_.optimistic_max_retries,
+        config_.measure_lock_wait_time,
+        slot,
+        results_out
+    );
+}
 
-    struct TouchedPartition {
-        std::size_t part_idx;
-        VersionToken token;
-    };
-
-    std::vector<TouchedPartition> touched;
-    std::vector<KeyValue> scratch;
-    scratch.reserve(scan_count);
-
-    for (std::uint32_t attempt = 0; attempt <= max_retries; ++attempt) {
-        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_attempts, 1ULL);
-        if (attempt > 0) {
-            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_retries, 1ULL);
-            cpu_relax();
-        }
-
-        scratch.clear();
-        touched.clear();
-        bool aborted = false;
-
-        for (std::size_t p = start_part; p < partitions_.size() && scratch.size() < scan_count; ++p) {
-            const Partition& part = *partitions_[p];
-            const auto token_opt = part.versioned_lock.try_begin_read();
-            if (!token_opt.has_value()) {
-                aborted = true;
-                break;
-            }
-            const VersionToken token = *token_opt;
-            touched.push_back(TouchedPartition{.part_idx = p, .token = token});
-
-            const NodeBase* cur = part.root.load(std::memory_order_acquire);
-            std::size_t depth = 0;
-            while (cur != nullptr && !cur->is_leaf) {
-                if (depth >= kMaxTraversalDepth) {
-                    aborted = true;
-                    break;
-                }
-                const auto* internal = static_cast<const InternalNode*>(cur);
-                const std::size_t idx = find_child_index(internal, start_key, config_.internal_capacity);
-                const NodeBase* next = internal->children[idx].load(std::memory_order_acquire);
-                if (!part.versioned_lock.validate_read(token) || next == nullptr) {
-                    aborted = true;
-                    break;
-                }
-                cur = next;
-                ++depth;
-            }
-            if (aborted || cur == nullptr || !cur->is_leaf) {
-                aborted = true;
-                break;
-            }
-
-            const auto* leaf = static_cast<const LeafNode*>(cur);
-            std::size_t pos = lower_bound_leaf(leaf, start_key, config_.leaf_capacity);
-            std::size_t leaf_hops = 0;
-            const std::size_t max_hops = part.leaf_count.load(std::memory_order_acquire) + 4;
-
-            while (leaf != nullptr && scratch.size() < scan_count) {
-                if (leaf_hops++ > max_hops) {
-                    aborted = true;
-                    break;
-                }
-                const std::size_t cnt = std::min<std::size_t>(
-                    leaf->count.load(std::memory_order_acquire),
-                    config_.leaf_capacity
-                );
-                while (pos < cnt && scratch.size() < scan_count) {
-                    const Key k = leaf->keys[pos].load(std::memory_order_acquire);
-                    const Value v = leaf->values[pos].load(std::memory_order_acquire);
-                    if (k >= start_key) {
-                        scratch.push_back(KeyValue{.key = k, .value = v});
-                    }
-                    ++pos;
-                }
-                const LeafNode* next = leaf->next_leaf.load(std::memory_order_acquire);
-                if (!part.versioned_lock.validate_read(token)) {
-                    aborted = true;
-                    break;
-                }
-                leaf = next;
-                pos = 0;
-            }
-            if (aborted) {
-                break;
-            }
-        }
-
-        if (!aborted) {
-            // Re-validate all touched partitions to preserve atomic cross-partition snapshot semantics.
-            for (const auto& tp : touched) {
-                if (!partitions_[tp.part_idx]->versioned_lock.validate_read(tp.token)) {
-                    aborted = true;
-                    break;
-                }
-            }
-        }
-
-        if (!aborted) {
-            AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_succeeded, 1ULL);
-            results_out = std::move(scratch);
-            return IndexStatus::Ok;
-        }
-        AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_validations_failed, 1ULL);
-    }
-
-    // Fallback to ascending shared-locked cross-partition scan.
-    AlignedThreadMetricsSlot::add_relaxed(slot.optimistic_fallbacks, 1ULL);
-    results_out.clear();
-    std::deque<VersionedLock::FallbackReadGuard> fallback_guards;
-    for (std::size_t p = start_part; p < partitions_.size() && results_out.size() < scan_count; ++p) {
-        const auto start = config_.measure_lock_wait_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        fallback_guards.emplace_back(partitions_[p]->versioned_lock);
-        if (config_.measure_lock_wait_time) {
-            AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_ns, elapsed_ns_since(start));
-            AlignedThreadMetricsSlot::add_relaxed(slot.lock_wait_samples, 1ULL);
-        }
-        scan_locked_partition(
-            *partitions_[p],
-            start_key,
-            scan_count,
-            config_.leaf_capacity,
-            config_.internal_capacity,
-            results_out
-        );
-    }
-    return IndexStatus::Ok;
+IndexStatus PartitionedBPlusTree::range_scan_opal(
+    std::size_t start_part,
+    Key start_key,
+    std::size_t scan_count,
+    std::vector<KeyValue>& results_out
+) const {
+    auto& slot = metrics_.local_slot();
+    const std::uint32_t max_retries = adaptive_controller_.is_enabled()
+        ? adaptive_controller_.current_policy_fast().optimistic_max_retries
+        : config_.optimistic_max_retries;
+    return range_scan_optimistic_with_lock<OpalHybridLock>(
+        partitions_,
+        [](const Partition& part) -> const OpalHybridLock& { return part.opal_lock; },
+        start_part,
+        start_key,
+        scan_count,
+        config_.leaf_capacity,
+        config_.internal_capacity,
+        max_retries,
+        config_.measure_lock_wait_time,
+        slot,
+        results_out
+    );
 }
 
 void PartitionedBPlusTree::rebuild_partition_locked(Partition& part, std::span<const KeyValue> entries) {
@@ -1005,11 +1326,16 @@ IndexStats PartitionedBPlusTree::stats() const {
 }
 
 IndexMetricsSnapshot PartitionedBPlusTree::collect_metrics() const {
-    return metrics_.snapshot();
+    IndexMetricsSnapshot snap = metrics_.snapshot();
+    snap.adaptive = adaptive_controller_.metrics_snapshot();
+    return snap;
 }
 
 void PartitionedBPlusTree::reset_metrics() {
     metrics_.reset();
+    adaptive_controller_.reset();
+    adaptive_prev_snapshot_ = IndexMetricsSnapshot{};
+    adaptive_op_counter_.store(0, std::memory_order_relaxed);
 }
 
 bool PartitionedBPlusTree::verify_partition_unlocked(
@@ -1159,14 +1485,11 @@ bool PartitionedBPlusTree::verify_partition_unlocked(
 }
 
 bool PartitionedBPlusTree::verify_invariants(std::string* error_out) const {
-    if (implementation_status() != ImplementationStatus::Implemented) {
-        return true;
-    }
-
     std::deque<RwLock::SharedGuard> rw_guards;
     std::deque<VersionedLock::FallbackReadGuard> ver_guards;
     std::deque<McsQNode> mcs_nodes;
     std::deque<McsLock::McsGuard> mcs_guards;
+    std::deque<OpalHybridLock::FallbackReadGuard> opal_guards;
 
     for (const auto& part_ptr : partitions_) {
         switch (config_.lock_mode) {
@@ -1182,7 +1505,8 @@ bool PartitionedBPlusTree::verify_invariants(std::string* error_out) const {
                 break;
             case LockMode::OpalHybrid:
             case LockMode::AdaptiveExtension:
-                return true;
+                opal_guards.emplace_back(part_ptr->opal_lock);
+                break;
         }
     }
 
