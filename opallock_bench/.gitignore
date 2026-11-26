@@ -1,0 +1,40 @@
+# Build directories and CMake/CTest outputs
+build/
+cmake-build-*/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled objects, libraries, and binaries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# Generated benchmark data and plots (keep .gitkeep)
+results/*.csv
+results/*.json
+!results/.gitkeep
+figures/*.png
+figures/*.pdf
+figures/*.svg
+!figures/.gitkeep
+
+# Python analysis caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
