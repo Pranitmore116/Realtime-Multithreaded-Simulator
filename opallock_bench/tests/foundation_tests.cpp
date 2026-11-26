@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -72,6 +73,9 @@ void test_common_type_definitions() {
     OPALLOCK_CHECK(provenance_of(LockMode::AdaptiveExtension) == LockProvenance::OriginalProjectExtension);
 
     OPALLOCK_CHECK(parse_lock_mode("opal_hybrid") == LockMode::OpalHybrid);
+    OPALLOCK_CHECK(parse_lock_mode("RW_LOCK") == LockMode::PessimisticRW);
+    OPALLOCK_CHECK(parse_lock_mode("OPTIMISTIC_VERSIONED") == LockMode::OptimisticVersion);
+    OPALLOCK_CHECK(parse_lock_mode("MCS_LOCK") == LockMode::McsExclusive);
     OPALLOCK_CHECK(parse_distribution("zipfian") == DistributionType::Zipfian);
     OPALLOCK_CHECK(!parse_lock_mode("nonexistent_lock").has_value());
 }
@@ -94,24 +98,20 @@ void test_workload_configuration_validity() {
     OPALLOCK_CHECK(ycsb_e.mix.range_scan_pct == 95 && ycsb_e.mix.insert_pct == 5);
     OPALLOCK_CHECK(dyn.phases.size() == 3);
 
-    // Reject invalid operation mix (does not sum to 100%).
     WorkloadConfig bad_mix = ycsb_a;
     bad_mix.mix.update_pct = 40;
     OPALLOCK_CHECK(!bad_mix.is_valid(&err));
 
-    // Reject invalid scan bounds.
     WorkloadConfig bad_scan = ycsb_e;
     bad_scan.range_scan_min = 60;
     bad_scan.range_scan_max = 50;
     OPALLOCK_CHECK(!bad_scan.is_valid(&err));
 
-    // Validate distribution boundaries.
     OPALLOCK_CHECK((DistributionConfig{DistributionType::Uniform, 0.0}.is_valid()));
     OPALLOCK_CHECK((DistributionConfig{DistributionType::Zipfian, 0.99}.is_valid()));
     OPALLOCK_CHECK(!(DistributionConfig{DistributionType::Zipfian, 0.0}.is_valid()));
     OPALLOCK_CHECK(!(DistributionConfig{DistributionType::Zipfian, 1.0}.is_valid()));
 
-    // Reject invalid ExperimentConfig.
     ExperimentConfig bad_exp;
     bad_exp.distributions.push_back(DistributionConfig{DistributionType::Uniform, 0.0});
     bad_exp.workloads.push_back(ycsb_a);
@@ -121,10 +121,31 @@ void test_workload_configuration_validity() {
     OPALLOCK_CHECK(!bad_exp.is_valid(&err));
 }
 
-void test_index_interface_compilation() {
+void test_index_interface_and_phase2_status() {
     using namespace opallock;
 
-    std::unique_ptr<IConcurrentIndex> index = std::make_unique<PartitionedBPlusTree>(
+    // Phase 2 implemented baselines: PessimisticRW, OptimisticVersion, McsExclusive.
+    for (const LockMode mode : {
+             LockMode::PessimisticRW,
+             LockMode::OptimisticVersion,
+             LockMode::McsExclusive,
+         }) {
+        std::unique_ptr<IConcurrentIndex> index = std::make_unique<PartitionedBPlusTree>(
+            PartitionedBPlusTreeConfig{
+                .partition_count = 8,
+                .leaf_capacity = 16,
+                .internal_capacity = 16,
+                .expected_initial_keys = 1'000,
+                .lock_mode = mode,
+            }
+        );
+        OPALLOCK_CHECK(index->lock_mode() == mode);
+        OPALLOCK_CHECK(index->implementation_status() == ImplementationStatus::Implemented);
+        OPALLOCK_CHECK(index->stats().partition_count == 8);
+    }
+
+    // OPAL hybrid remains intentionally stubbed until Phase 3.
+    std::unique_ptr<IConcurrentIndex> opal_index = std::make_unique<PartitionedBPlusTree>(
         PartitionedBPlusTreeConfig{
             .partition_count = 16,
             .leaf_capacity = 64,
@@ -134,29 +155,28 @@ void test_index_interface_compilation() {
         }
     );
 
-    OPALLOCK_CHECK(index->lock_mode() == LockMode::OpalHybrid);
-    OPALLOCK_CHECK(index->implementation_status() == ImplementationStatus::StubOnly);
-    OPALLOCK_CHECK(index->stats().partition_count == 16);
+    OPALLOCK_CHECK(opal_index->lock_mode() == LockMode::OpalHybrid);
+    OPALLOCK_CHECK(opal_index->implementation_status() == ImplementationStatus::StubOnly);
 
     Value val = 42;
     std::vector<KeyValue> scan_out;
     const KeyValue sample_entries[] = {{1, 10}, {2, 20}};
-    OPALLOCK_CHECK(index->get(1, val) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(index->update(1, 99) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(index->insert(3, 30) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(index->range_scan(1, 10, scan_out) == IndexStatus::NotImplemented);
-    OPALLOCK_CHECK(index->bulk_load(sample_entries) == IndexStatus::NotImplemented);
+    OPALLOCK_CHECK(opal_index->get(1, val) == IndexStatus::NotImplemented);
+    OPALLOCK_CHECK(opal_index->update(1, 99) == IndexStatus::NotImplemented);
+    OPALLOCK_CHECK(opal_index->insert(3, 30) == IndexStatus::NotImplemented);
+    OPALLOCK_CHECK(opal_index->range_scan(1, 10, scan_out) == IndexStatus::NotImplemented);
+    OPALLOCK_CHECK(opal_index->bulk_load(sample_entries) == IndexStatus::NotImplemented);
 
     bool threw_invalid = false;
     try {
-        (void)PartitionedBPlusTree(PartitionedBPlusTreeConfig{.partition_count = 0});
+        PartitionedBPlusTree invalid_tree(PartitionedBPlusTreeConfig{.partition_count = 0});
     } catch (const std::invalid_argument&) {
         threw_invalid = true;
     }
     OPALLOCK_CHECK(threw_invalid);
 }
 
-void test_lock_interface_compilation_and_stub_safety() {
+void test_lock_interfaces_and_metrics_guards() {
     using namespace opallock;
 
     static_assert(SharedExclusiveLockable<RwLock>);
@@ -165,8 +185,13 @@ void test_lock_interface_compilation_and_stub_safety() {
     static_assert(OperationAwareBatchLockable<OpalHybridLock>);
 
     OPALLOCK_CHECK(RwLock::capabilities().provenance == LockProvenance::ConventionalBaseline);
+    OPALLOCK_CHECK(RwLock::capabilities().status == ImplementationStatus::Implemented);
     OPALLOCK_CHECK(VersionedLock::capabilities().supports_optimistic_reads);
+    OPALLOCK_CHECK(VersionedLock::capabilities().status == ImplementationStatus::Implemented);
+    OPALLOCK_CHECK(McsLock::capabilities().status == ImplementationStatus::Implemented);
+
     OPALLOCK_CHECK(OpalHybridLock::capabilities().provenance == LockProvenance::OpalInspiredMechanism);
+    OPALLOCK_CHECK(OpalHybridLock::capabilities().status == ImplementationStatus::StubOnly);
     OPALLOCK_CHECK(OpalHybridLock::capabilities().supports_optimistic_reads);
     OPALLOCK_CHECK(OpalHybridLock::capabilities().supports_batched_updates);
     OPALLOCK_CHECK(OpalHybridLock::capabilities().uses_mcs_smo_queue);
@@ -177,13 +202,29 @@ void test_lock_interface_compilation_and_stub_safety() {
     OpalHybridLock opal;
     McsQNode qnode;
 
-    OPALLOCK_CHECK(!rw.is_implemented());
-    OPALLOCK_CHECK(!ver.is_implemented());
-    OPALLOCK_CHECK(!mcs.is_implemented());
+    OPALLOCK_CHECK(rw.is_implemented());
+    OPALLOCK_CHECK(ver.is_implemented());
+    OPALLOCK_CHECK(mcs.is_implemented());
     OPALLOCK_CHECK(!opal.is_implemented());
 
-    OPALLOCK_CHECK(!ver.try_begin_read().has_value());
-    OPALLOCK_CHECK(!ver.validate_read(VersionToken{0}));
+    {
+        RwLock::SharedGuard sg(rw);
+        OPALLOCK_CHECK(sg.owns_lock());
+    }
+    {
+        RwLock::ExclusiveGuard eg(rw);
+        OPALLOCK_CHECK(eg.owns_lock());
+    }
+    {
+        const auto token = ver.try_begin_read();
+        OPALLOCK_CHECK(token.has_value() && ver.validate_read(*token));
+    }
+    {
+        McsLock::McsGuard mg(mcs, qnode);
+        OPALLOCK_CHECK(mg.owns_lock());
+    }
+
+    // OPAL hybrid remains stubbed in Phase 2.
     OPALLOCK_CHECK(!opal.try_begin_read().has_value());
     OPALLOCK_CHECK(!opal.validate_read(VersionToken{0}));
     OPALLOCK_CHECK(opal.flush_pending_updates() == 0);
@@ -198,25 +239,42 @@ void test_lock_interface_compilation_and_stub_safety() {
     OPALLOCK_CHECK(task.is_well_formed());
     OPALLOCK_CHECK(!opal.try_submit_update(task));
 
-    auto expect_logic_error = [](auto fn) {
-        try {
-            fn();
-            return false;
-        } catch (const std::logic_error&) {
-            return true;
-        }
-    };
+    bool opal_threw = false;
+    try {
+        OpalHybridLock::SmoGuard g(opal, qnode);
+        (void)g;
+    } catch (const std::logic_error&) {
+        opal_threw = true;
+    }
+    OPALLOCK_CHECK(opal_threw);
 
-    OPALLOCK_CHECK(expect_logic_error([&] { RwLock::SharedGuard g(rw); (void)g; }));
-    OPALLOCK_CHECK(expect_logic_error([&] { RwLock::ExclusiveGuard g(rw); (void)g; }));
-    OPALLOCK_CHECK(expect_logic_error([&] { VersionedLock::WriteGuard g(ver); (void)g; }));
-    OPALLOCK_CHECK(expect_logic_error([&] { McsLock::McsGuard g(mcs, qnode); (void)g; }));
-    OPALLOCK_CHECK(expect_logic_error([&] { OpalHybridLock::SmoGuard g(opal, qnode); (void)g; }));
+    // PerThreadMetricsRegistry aggregates per-thread slots cleanly.
+    PerThreadMetricsRegistry registry;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&registry] {
+            auto& slot = registry.local_slot();
+            AlignedThreadMetricsSlot::add_relaxed(slot.read_operations, 10);
+            AlignedThreadMetricsSlot::add_relaxed(slot.write_operations, 5);
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    const auto snap = registry.snapshot();
+    OPALLOCK_CHECK(snap.read_operations == 40);
+    OPALLOCK_CHECK(snap.write_operations == 20);
 
     // Ensure CSV formatter refuses to emit unmeasured records.
     OPALLOCK_CHECK(!benchmark_csv_header().empty());
     const BenchmarkResult unmeasured{};
-    OPALLOCK_CHECK(expect_logic_error([&] { (void)format_benchmark_csv_row(unmeasured); }));
+    bool csv_threw = false;
+    try {
+        (void)format_benchmark_csv_row(unmeasured);
+    } catch (const std::logic_error&) {
+        csv_threw = true;
+    }
+    OPALLOCK_CHECK(csv_threw);
 }
 
 void test_config_loading(const std::filesystem::path& config_path) {
@@ -253,11 +311,9 @@ void test_config_loading(const std::filesystem::path& config_path) {
     OPALLOCK_CHECK(cfg.workloads[3].preset == WorkloadPreset::DynamicPhaseShift);
     OPALLOCK_CHECK(cfg.workloads[3].phases.size() == 3);
 
-    // Verify clean failure on missing file.
     const auto missing = load_experiment_config_yaml(config_path.parent_path() / "does_not_exist.yaml");
     OPALLOCK_CHECK(!missing.ok);
 
-    // Verify clean failure on malformed mix file.
     const auto tmp_bad = std::filesystem::temp_directory_path() / "opallock_invalid_test.yaml";
     {
         std::ofstream out(tmp_bad);
@@ -300,12 +356,12 @@ int main(int argc, char* argv[]) {
     test_cpp20_compiler_configuration();
     test_common_type_definitions();
     test_workload_configuration_validity();
-    test_index_interface_compilation();
-    test_lock_interface_compilation_and_stub_safety();
+    test_index_interface_and_phase2_status();
+    test_lock_interfaces_and_metrics_guards();
     test_config_loading(config_path);
 
     if (g_failures == 0) {
-        std::cout << "[PASS] All OpalLock-Bench Phase 1 foundation tests passed.\n";
+        std::cout << "[PASS] All OpalLock-Bench foundation tests passed.\n";
         return 0;
     }
 

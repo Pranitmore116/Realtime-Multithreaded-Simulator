@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpalLock-Bench One-Command Reproducibility Entrypoint (Phase 1 Foundation)
+# OpalLock-Bench One-Command Reproducibility Entrypoint (Phase 2)
 #
-# In Phase 1, this script executes only the genuinely implemented steps:
-#   1. Configure and build the C++20 CMake project.
-#   2. Run CTest (foundation tests and CLI config validation).
-#   3. Verify the analysis script in non-fabricating check mode.
+# In Phase 2, this script executes the genuinely implemented stages:
+#   1. Configure and build the C++20 CMake project (with optional sanitizers).
+#   2. Run CTest (foundation, B+ Tree, synchronization, concurrent stress, CLI).
+#   3. Validate config/experiments.yaml via CLI.
+#   4. Verify the analysis script in non-fabricating check mode.
 #
-# Benchmark sweep execution and plot generation will be enabled in Phases 4-5.
+# OPAL hybrid execution, YCSB benchmark sweeps, and plot generation remain
+# reserved for Phases 3-5.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPALLOCK_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${OPALLOCK_BUILD_DIR:-${OPALLOCK_ROOT}/build}"
 BUILD_TYPE="${OPALLOCK_BUILD_TYPE:-Release}"
+ENABLE_ASAN="${OPALLOCK_ENABLE_ASAN:-OFF}"
+ENABLE_TSAN="${OPALLOCK_ENABLE_TSAN:-OFF}"
 
 if ! command -v cmake >/dev/null 2>&1; then
     echo "Error: cmake (>= 3.20) is required but was not found on PATH." >&2
@@ -25,13 +29,16 @@ if ! command -v ctest >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "==> Configuring OpalLock-Bench (${BUILD_TYPE})..."
-cmake -S "${OPALLOCK_ROOT}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
+echo "==> Configuring OpalLock-Bench (${BUILD_TYPE}, ASan/UBSan=${ENABLE_ASAN}, TSan=${ENABLE_TSAN})..."
+cmake -S "${OPALLOCK_ROOT}" -B "${BUILD_DIR}" \
+    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+    -DOPALLOCK_ENABLE_ASAN="${ENABLE_ASAN}" \
+    -DOPALLOCK_ENABLE_TSAN="${ENABLE_TSAN}"
 
 echo "==> Building OpalLock-Bench..."
 cmake --build "${BUILD_DIR}" --config "${BUILD_TYPE}" --parallel
 
-echo "==> Running CTest foundation suite..."
+echo "==> Running CTest suite..."
 ctest --test-dir "${BUILD_DIR}" --build-config "${BUILD_TYPE}" --output-on-failure
 
 echo "==> Validating experiment configuration via CLI..."
@@ -49,7 +56,8 @@ elif command -v python >/dev/null 2>&1; then
     python "${OPALLOCK_ROOT}/analysis/plot_results.py" --check
 fi
 
+# TODO(Phase 3): Implement OpalHybridLock (optimistic reads, fp update batching, MCS SMOs).
 # TODO(Phase 4): Execute YCSB-A, YCSB-B, YCSB-E, and dynamic phase-shift sweep -> results/*.csv
 # TODO(Phase 5): Generate throughput, tail-latency, and phase-shift figures -> figures/*.png
 
-echo "==> Phase 1 foundation build and verification complete."
+echo "==> Phase 2 build and verification complete."
