@@ -26,12 +26,14 @@ Makefile
 *.ilk
 *.exp
 
-# Generated benchmark data, logs, and plots (preserve .gitkeep)
+# Generated benchmark data, logs, and plots (preserve .gitkeep & published figures/summary/configs)
 results/*.csv
 results/*.json
 results/raw/*.csv
 results/summary/*.csv
+!results/summary/statistical_summary.csv
 results/configs/*.yaml
+!results/configs/bench_20261130_*_config.yaml
 results/logs/*.csv
 results/logs/*.log
 !results/.gitkeep
@@ -43,7 +45,7 @@ figures/*.png
 figures/*.pdf
 figures/*.svg
 !figures/.gitkeep
-results/figures/*.png
+!results/figures/*.png
 results/figures/*.pdf
 results/figures/*.svg
 !results/figures/.gitkeep

@@ -79,6 +79,7 @@ def _select_latency_slice(
             1 - ctx.is_smoke_test,
             len(by_ctx[ctx]),
             ctx.thread_count,
+            1 if ctx.workload == "workload_a" else 0,
         ),
     )
     return best_ctx, by_ctx[best_ctx]
@@ -149,12 +150,15 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
             else:
                 ax.plot(xs, ys, marker="o", label=label)
 
+        thread_ticks = sorted({r.context.thread_count for r in rows})
+        ax.set_xticks(thread_ticks)
+        ax.set_xticklabels([str(t) for t in thread_ticks])
         ax.set_xlabel("Thread Count")
         ax.set_ylabel("Throughput (Million ops/sec)")
         ax.set_ylim(bottom=0.0)
         ax.set_title(f"Throughput Scalability — {wl} ({dist}, N={ds_size:,})")
         ax.grid(True, linestyle="--", alpha=0.4)
-        ax.legend(frameon=True)
+        ax.legend(frameon=True, loc="upper left")
         fig.tight_layout()
         fig.savefig(figures_dir / "throughput_scalability.png", dpi=300)
         plt.close(fig)
@@ -174,19 +178,20 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
 
         x_pos = list(range(len(labels)))
         width = 0.25
-        fig, ax = plt.subplots(figsize=(9.0, 5.0), dpi=300)
+        fig, ax = plt.subplots(figsize=(9.0, 5.2), dpi=300)
         ax.bar([x - width for x in x_pos], p50, width=width, label="P50")
         ax.bar(x_pos, p95, width=width, label="P95")
         ax.bar([x + width for x in x_pos], p99, width=width, label="P99")
         ax.set_xticks(x_pos)
         ax.set_xticklabels(labels, rotation=15, ha="right")
         ax.set_ylabel("Latency (microseconds)")
-        ax.set_ylim(bottom=0.0)
+        max_lat = max(p50 + p95 + p99) if (p50 or p95 or p99) else 1.0
+        ax.set_ylim(bottom=0.0, top=max_lat * 1.12)
         ax.set_title(
             f"Tail Latency Comparison — {ctx.workload} ({ctx.key_distribution}, threads={ctx.thread_count})"
         )
         ax.grid(True, axis="y", linestyle="--", alpha=0.4)
-        ax.legend(frameon=True)
+        ax.legend(frameon=True, loc="upper left")
         fig.tight_layout()
         fig.savefig(figures_dir / "tail_latency_comparison.png", dpi=300)
         plt.close(fig)
@@ -202,42 +207,104 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
             "Run `--workload phase-shift` with duration-based timing to collect time-series telemetry."
         )
     else:
-        # Select latest run_id present in timeseries_rows.
-        latest_run = ds.timeseries_rows[-1]["run_id"]
-        ts_subset = [r for r in ds.timeseries_rows if r["run_id"] == latest_run and int(r["repetition"]) == 1]
-        if not ts_subset:
-            ts_subset = [r for r in ds.timeseries_rows if r["run_id"] == latest_run]
+        # Prefer verified non-smoke phase-shift runs over any smoke run.
+        non_smoke_ids = {
+            str(r["run_id"]) for r in ds.valid_rows if int(r["is_smoke_test"]) == 0
+        }
+        candidate_runs = [
+            str(r["run_id"])
+            for r in ds.timeseries_rows
+            if str(r["run_id"]) in non_smoke_ids and not str(r["run_id"]).startswith("smoke_")
+        ]
+        if not candidate_runs:
+            candidate_runs = [
+                str(r["run_id"])
+                for r in ds.timeseries_rows
+                if not str(r["run_id"]).startswith("smoke_")
+            ] or [str(r["run_id"]) for r in ds.timeseries_rows]
+        selected_run = candidate_runs[-1]
 
-        fig, ax = plt.subplots(figsize=(9.0, 5.0), dpi=300)
+        run_ts = [r for r in ds.timeseries_rows if str(r["run_id"]) == selected_run]
+        selected_threads = max(int(r["thread_count"]) for r in run_ts)
+        ts_subset = [
+            r for r in run_ts if int(r["thread_count"]) == selected_threads and int(r["repetition"]) == 1
+        ]
+        if not ts_subset:
+            ts_subset = [r for r in run_ts if int(r["thread_count"]) == selected_threads]
+
+        matching_valid = [
+            r
+            for r in ds.valid_rows
+            if str(r["run_id"]) == selected_run and int(r["thread_count"]) == selected_threads
+        ]
+        dataset_size = int(matching_valid[0]["dataset_size"]) if matching_valid else 0
+
+        fig, ax = plt.subplots(figsize=(9.2, 5.0), dpi=300)
         by_mode_ts: Dict[str, List[Dict[str, object]]] = {}
         for row in ts_subset:
             by_mode_ts.setdefault(str(row["lock_mode"]), []).append(row)
 
         transition_x: Optional[float] = None
+        max_y = 0.0
         for mode, pts in sorted(by_mode_ts.items()):
             pts.sort(key=lambda p: float(p["elapsed_seconds"]))
             xs = [float(p["elapsed_seconds"]) for p in pts]
             ys = [float(p["interval_throughput_mops"]) for p in pts]
-            ax.plot(xs, ys, marker=".", label=LOCK_DISPLAY.get(mode, mode))
+            max_y = max([max_y, *ys])
+            ax.plot(xs, ys, marker="o", markersize=4.5, linewidth=1.8, label=LOCK_DISPLAY.get(mode, mode))
             for p in pts:
                 if transition_x is None and p["phase_label"] == "phase_2_write_heavy":
                     transition_x = float(p["elapsed_seconds"])
 
         if transition_x is not None:
-            ax.axvline(transition_x, color="red", linestyle="--", label="Phase 1 -> Phase 2 Transition")
+            ax.axvline(
+                transition_x,
+                color="red",
+                linestyle="--",
+                linewidth=1.5,
+                label="Phase 1 -> Phase 2 Transition",
+            )
 
-        # Annotate adaptive state transitions if logged for this run.
-        for tr in ds.transition_rows:
-            if tr.get("run_id") == latest_run and tr.get("repetition") == "1":
-                t_sec = float(tr["timestamp_ns"]) / 1e9
-                ax.axvline(t_sec, color="gray", linestyle=":", alpha=0.6)
+        # Downsample dense adaptive transitions (>= 0.35s spacing, keeping final regime lock-in)
+        # so the legend labels switches cleanly without cluttering Phase 1.
+        raw_switch_times = sorted(
+            float(tr["timestamp_ns"]) / 1e9
+            for tr in ds.transition_rows
+            if tr.get("run_id") == selected_run
+            and tr.get("thread_count", str(selected_threads)) == str(selected_threads)
+            and tr.get("repetition") == "1"
+        )
+        plotted_switches: List[float] = []
+        for t_sec in raw_switch_times:
+            if not plotted_switches or (t_sec - plotted_switches[-1]) >= 0.35:
+                plotted_switches.append(t_sec)
+        if raw_switch_times and raw_switch_times[-1] not in plotted_switches:
+            if len(plotted_switches) >= 2 and (raw_switch_times[-1] - plotted_switches[-1]) < 0.20:
+                plotted_switches[-1] = raw_switch_times[-1]
+            else:
+                plotted_switches.append(raw_switch_times[-1])
+
+        for idx, t_sec in enumerate(plotted_switches):
+            ax.axvline(
+                t_sec,
+                color="gray",
+                linestyle=":",
+                linewidth=1.1,
+                alpha=0.7,
+                label="Adaptive Mode Switch" if idx == 0 else None,
+            )
 
         ax.set_xlabel("Elapsed Time (seconds)")
         ax.set_ylabel("Interval Throughput (Million ops/sec)")
-        ax.set_ylim(bottom=0.0)
-        ax.set_title(f"Phase-Shift Workload Adaptation Over Time (run_id={latest_run})")
+        ax.set_ylim(bottom=0.0, top=(max_y * 1.15 if max_y > 0.0 else 1.0))
+        if dataset_size > 0:
+            ax.set_title(
+                f"Phase-Shift Workload Adaptation Over Time (N={dataset_size:,}, Threads={selected_threads})"
+            )
+        else:
+            ax.set_title(f"Phase-Shift Workload Adaptation Over Time (Threads={selected_threads})")
         ax.grid(True, linestyle="--", alpha=0.4)
-        ax.legend(frameon=True)
+        ax.legend(frameon=True, loc="upper right")
         fig.tight_layout()
         fig.savefig(figures_dir / "phase_shift_adaptation.png", dpi=300)
         plt.close(fig)
