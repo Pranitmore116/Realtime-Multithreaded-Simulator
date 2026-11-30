@@ -25,14 +25,23 @@ if ([string]::IsNullOrWhiteSpace($BuildDir)) {
 $ResultsDir = Join-Path $OpalLockRoot "results"
 $FiguresDir = Join-Path $ResultsDir "figures"
 
-$PythonCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $PythonCmd) {
-    $PythonCmd = Get-Command python3 -ErrorAction SilentlyContinue
-}
-if (-not $PythonCmd) {
+$PythonCandidates = @(
+    @(Get-Command -All python -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) +
+    @(Get-Command -All python3 -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+
+if (-not $PythonCandidates) {
     throw "Python 3 (>= 3.10) is required but was not found on PATH."
 }
-$PythonExe = $PythonCmd.Source
+
+$PythonExe = $PythonCandidates[0]
+foreach ($CandidatePy in $PythonCandidates) {
+    & $CandidatePy -B -c "import matplotlib" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $PythonExe = $CandidatePy
+        break
+    }
+}
 
 if (-not $AnalysisOnly) {
     if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
@@ -43,7 +52,7 @@ if (-not $AnalysisOnly) {
     }
 
     Write-Host "==> [1/7] Configuring CMake ($BuildType)..."
-    & cmake -S $OpalLockRoot -B $BuildDir -DCMAKE_BUILD_TYPE=$BuildType
+    & cmake -S $OpalLockRoot -B $BuildDir "-DCMAKE_BUILD_TYPE=$BuildType"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "==> [2/7] Building C++20 targets..."

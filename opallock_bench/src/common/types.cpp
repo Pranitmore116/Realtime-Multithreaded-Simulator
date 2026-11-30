@@ -12,7 +12,8 @@ namespace {
 [[nodiscard]] std::string to_lower_ascii(std::string_view input) {
     std::string out;
     out.reserve(input.size());
-    for (unsigned char ch : input) {
+    for (const char raw_ch : input) {
+        const auto ch = static_cast<unsigned char>(raw_ch);
         out.push_back(static_cast<char>(std::tolower(ch)));
     }
     return out;

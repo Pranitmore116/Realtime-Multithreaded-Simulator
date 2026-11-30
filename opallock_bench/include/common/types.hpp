@@ -67,6 +67,8 @@ enum class DistributionType : std::uint8_t {
     Zipfian = 1
 };
 
+using KeyDistribution = DistributionType;
+
 /// Standard workload presets defined in experiments.yaml.
 enum class WorkloadPreset : std::uint8_t {
     YcsbA = 0,

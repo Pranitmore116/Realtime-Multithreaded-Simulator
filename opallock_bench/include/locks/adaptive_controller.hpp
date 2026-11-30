@@ -1,5 +1,6 @@
 #pragma once
 
+#include "locks/index_lock.hpp"
 #include "metrics/benchmark_metrics.hpp"
 
 #include <atomic>

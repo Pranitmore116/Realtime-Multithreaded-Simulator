@@ -1,5 +1,8 @@
 #include "locks/mcs_lock.hpp"
 
+#include <cstdint>
+#include <thread>
+
 namespace opallock {
 
 McsLock::McsGuard::McsGuard(McsLock& lock, McsQNode& qnode) noexcept
@@ -30,8 +33,12 @@ void McsLock::lock(McsQNode& qnode) noexcept {
     McsQNode* pred = tail_.exchange(&qnode, std::memory_order_acq_rel);
     if (pred != nullptr) {
         pred->next.store(&qnode, std::memory_order_release);
+        std::uint32_t spins = 0;
         while (qnode.locked.load(std::memory_order_acquire)) {
             cpu_relax();
+            if ((++spins & 0x3FFU) == 0U) {
+                std::this_thread::yield();
+            }
         }
     }
 }
@@ -61,8 +68,12 @@ void McsLock::unlock(McsQNode& qnode) noexcept {
             return;
         }
         // A successor exchanged tail_ and has not yet linked itself into qnode.next.
+        std::uint32_t spins = 0;
         do {
             cpu_relax();
+            if ((++spins & 0x3FFU) == 0U) {
+                std::this_thread::yield();
+            }
             succ = qnode.next.load(std::memory_order_acquire);
         } while (succ == nullptr);
     }

@@ -20,20 +20,21 @@ PerThreadMetricsRegistry::PerThreadMetricsRegistry()
 AlignedThreadMetricsSlot& PerThreadMetricsRegistry::local_slot() {
     struct ThreadCache {
         std::uint64_t registry_id{0};
-        std::weak_ptr<Storage> storage;
         AlignedThreadMetricsSlot* slot{nullptr};
     };
 
+    // Trivially destructible thread-local cache: monotonically unique registry_id_
+    // guarantees stale pointers from destroyed registries are never reused and
+    // avoids Windows MinGW non-trivial TLS destructor issues at thread exit.
     thread_local ThreadCache tls_cache{};
 
-    if (tls_cache.registry_id == registry_id_ && tls_cache.slot != nullptr && !tls_cache.storage.expired()) {
+    if (tls_cache.registry_id == registry_id_ && tls_cache.slot != nullptr) {
         return *tls_cache.slot;
     }
 
     std::lock_guard<std::mutex> guard(storage_->mutex);
     AlignedThreadMetricsSlot& created = storage_->slots.emplace_back();
     tls_cache.registry_id = registry_id_;
-    tls_cache.storage = storage_;
     tls_cache.slot = &created;
     return created;
 }

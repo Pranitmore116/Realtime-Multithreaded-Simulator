@@ -103,34 +103,54 @@ Collected from the local development host (`environment_info.cpp` falls back to 
 
 | Hardware / Environment Field | Observed Development Host Value | Status / Notes |
 |---|---|---|
-| **OS / Platform** | `Windows-10-10.0.26200-SP0` (`AMD64`, WSL2 `Ubuntu` present) | Detected locally |
-| **CPU Model** | `Intel64 Family 6 Model 126 Stepping 5, GenuineIntel` | Detected locally |
+| **OS / Platform** | `Windows 10 Home Single Language build 26200 (x86_64)` | Detected locally |
+| **CPU Model** | `Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz` | Detected locally |
 | **Physical / Logical Cores** | `2` physical cores / `4` logical processors | Detected locally |
-| **Total System RAM** | `7.77 GiB` | Detected locally |
-| **CPU Frequency / Governor** | `Unknown` | Not queried / not forced on local Windows host |
-| **NUMA Topology** | `Unknown` | Not exposed locally (laptop-class 2-core package) |
-| **C++20 Compiler & CMake** | **Not installed locally** | Verified absent (`cmake`, `ctest`, `g++`, `clang++`, `cl` missing on host & WSL2) |
+| **Total System RAM** | `7959 MiB` (`7.77 GiB`) | Detected locally |
+| **CPU Frequency / Governor** | `1.20 GHz` base (unpinned) | Not frequency-locked on Windows host |
+| **NUMA Topology** | Single-socket laptop package | `2` physical cores |
+| **C++20 Compiler & Build** | `GCC 16.2.0` (WinLibs POSIX UCRT), `CMake 4.4.4`, `Ninja 1.13.2` | Verified locally (`Release`, `-std=c++20`) |
+| **Python Analysis** | `Python 3.13` (Anaconda) with `matplotlib 3.10.6` | Verified locally (`9/9` unit tests pass) |
 | **CPU Affinity** | `not_pinned` | Documented default in `environment_info.cpp` |
 
 ---
 
 ## 4. Key Quantitative Results & Figures
 
-> [!WARNING]
-> **Status: PENDING EXPERIMENTAL DATA (0 Valid Benchmark Runs Executed Locally).**
-> Neither `cmake` nor a C++20 compiler (`g++`, `clang++`, `cl`) is installed on this development host or inside WSL2 `Ubuntu`, and `matplotlib` is not installed in the Python environment. Per strict scientific integrity rules, **zero synthetic CSVs, mock confidence intervals, or fabricated PNG figures have been generated.**
+> [!NOTE]
+> **Verified Local Execution (`n=3` repetitions, `1, 2, 4` threads):**
+> All `8/8` CTest targets (`OpalLock.FoundationTests` through `OpalLock.CliCorrectnessEquivalence`) and `9/9` Python analysis unit tests pass on this host. Measured results below reflect `9` validated raw CSV files (`167` valid runs, `0` failed runs, `160` phase-shift time-series samples) executed with `warmup = 2s`, `duration = 5s`, `repetitions = 3` (`seed = 42`) across `Workload A`, `Workload B`, `Workload E` (`zipfian`, `theta = 0.99`), and `Phase-Shift` (`2, 4` threads, `warmup = 2s`, `duration = 6s`). Because `n = 3 < 5` and the host has `2` physical / `4` logical cores, `8`/`16`-thread sweeps and full `uniform` sweeps from `config/experiments.yaml` remain unexecuted, and findings are exploratory.
 
-### Planned Statistical Metrics & Hypotheses Under Test
+### Exploratory Measured Highlights (`threads = 1, 2, 4`, `n = 3`, Zipfian `theta = 0.99`)
 
-When executed via [`run_all.sh`](run_all.sh) or [`run_all.ps1`](run_all.ps1) on a machine with a C++20 toolchain and `matplotlib>=3.7`:
+| Workload (`n=3`) | Threads | Lock Mode | Mean (Mops/s) | 95% t-CI (Mops/s) | P99 (us) | vs `pessimistic_rw` Tput |
+|---|---:|---|---:|---:|---:|---:|
+| **Workload A** (50% GET / 50% UPDATE) | `4` | `mcs_exclusive` | `4.9743` | `[2.679, 7.269]` | `1.33` | `+119.71%` |
+| **Workload A** | `4` | `adaptive_extension` | `3.6783` | `[3.376, 3.980]` | `2.90` | `+62.47%` |
+| **Workload A** | `4` | `opal_hybrid` | `3.5838` | `[2.773, 4.395]` | `1.83` | `+58.29%` |
+| **Workload A** | `4` | `optimistic_version` | `3.4832` | `[1.476, 5.490]` | `3.13` | `+53.85%` |
+| **Workload A** | `4` | `pessimistic_rw` | `2.2640` | `[2.055, 2.473]` | `18.93` | `+0.00%` |
+| **Workload B** (95% GET / 5% UPDATE) | `4` | `optimistic_version` | `3.3859` | `[0.000, 7.141]` | `1.43` | `+99.92%` |
+| **Workload B** | `4` | `opal_hybrid` | `2.7515` | `[0.106, 5.397]` | `1.53` | `+62.46%` |
+| **Workload B** | `4` | `adaptive_extension` | `2.3130` | `[0.282, 4.344]` | `1.67` | `+36.56%` |
+| **Workload B** | `4` | `pessimistic_rw` | `1.6937` | `[1.349, 2.038]` | `4.80` | `+0.00%` |
+| **Workload B** | `4` | `mcs_exclusive` | `0.2502` | `[0.029, 0.471]` | `193.30` | `-85.23%` |
+| **Workload E** (95% SCAN / 5% INSERT) | `4` | `opal_hybrid` | `2.2940` | `[0.000, 5.040]` | `2.43` | `+65.02%` |
+| **Workload E** | `4` | `optimistic_version` | `1.7558` | `[1.363, 2.148]` | `2.20` | `+26.30%` |
+| **Workload E** | `4` | `adaptive_extension` | `1.6076` | `[0.778, 2.437]` | `2.53` | `+15.64%` |
+| **Workload E** | `4` | `pessimistic_rw` | `1.3901` | `[1.371, 1.409]` | `5.87` | `+0.00%` |
+| **Workload E** | `4` | `mcs_exclusive` | `0.0582` | `[0.020, 0.096]` | `1370.73` | `-95.81%` |
+| **Phase-Shift** (`adaptive_extension`) | `2` / `4` | `adaptive_extension` | `2.6792` / `3.7306` | `[2.405, 2.954]` / `[2.824, 4.638]` | `2.17` / `4.77` | `45.33` / `58.33` transitions |
+
+### Statistical Pipeline & Generated Figures
 
 - [`analysis/analyze_results.py`](analysis/analyze_results.py) aggregates strictly over comparable `(is_smoke_test, workload, key_distribution, zipf_theta, thread_count, dataset_size, measurement_seconds, build_type)` contexts, computing mean/median/stdev/CV throughput, exact **95% Student-$t$ confidence intervals** (`t_critical_95`), P50/P95/P99 latencies in microseconds, optimistic abort rates, batch sizes, structural split counts (`smo_total`), adaptive transition counts, and relative improvements against matching `pessimistic_rw` baselines into [`results/summary/research_findings.md`](results/summary/research_findings.md) and `results/summary/statistical_summary.csv`.
 - [`analysis/generate_plots.py`](analysis/generate_plots.py) generates three 300 DPI research figures strictly from verified CSV rows:
-  1. `results/figures/throughput_scalability.png` — Throughput (Mops/sec) vs thread count across all five synchronization modes with 95% Student-$t$ error bars.
+  1. `results/figures/throughput_scalability.png` — Throughput (Mops/sec) vs thread count across synchronization modes with 95% Student-$t$ error bars.
   2. `results/figures/tail_latency_comparison.png` — P50 / P95 / P99 latency (microseconds) across synchronization modes at comparable high contention.
-  3. `results/figures/phase_shift_adaptation.png` — Interval throughput (`Mops/sec`) over elapsed time across Phase 1 -> Phase 2 transition, plotted strictly from `results/logs/*_timeseries.csv` and `results/logs/*_adaptive_transitions.csv` (explicitly skipped when time-series telemetry is absent).
+  3. `results/figures/phase_shift_adaptation.png` — Interval throughput (`Mops/sec`) over elapsed time across Phase 1 -> Phase 2 transition, plotted strictly from `results/logs/*_timeseries.csv` and `results/logs/*_adaptive_transitions.csv`.
 
-See [`results/summary/research_findings.md`](results/summary/research_findings.md) for the current audit status report.
+See [`results/summary/research_findings.md`](results/summary/research_findings.md) for the complete 59-group statistical breakdown.
 
 ---
 
@@ -189,7 +209,7 @@ python -B opallock_bench/analysis/generate_plots.py --check
 
 ## 6. Threats to Validity & Future Work
 
-1. **Unverified Local C++ Compilation & Runtime Execution:** Because `cmake`, `ctest`, and C++20 compilers (`g++`, `clang++`, `cl`) are absent on this host and WSL2 `Ubuntu`, compilation of all C++ targets, execution of all 8 CTest targets (`OpalLock.FoundationTests` through `OpalLock.CliCorrectnessEquivalence`), ASan/UBSan/TSan runs, and live CSV generation remain **unverified** until run on a C++20 host.
+1. **Exploratory Sample Size & Unexecuted Full Matrix:** All `8/8` CTest targets (`OpalLock.FoundationTests` through `OpalLock.CliCorrectnessEquivalence`) and `9/9` Python analysis tests pass locally under `GCC 16.2.0` (`Release`, `-std=c++20`), but ASan/TSan sanitizer runs, `8`/`16`-thread sweeps, and full `5`-repetition `uniform` sweeps from `config/experiments.yaml` remain unexecuted (`n=3` exploratory runs only).
 2. **Host Concurrency Ceiling (`2` Physical / `4` Logical Cores):** Full thread sweeps (`8` and `16` threads) on the current host will oversubscribe physical cores. Genuine multicore scalability characterization requires `>= 16` physical cores.
 3. **Lack of Thread Pinning & Frequency Lock:** `cpu_affinity` is recorded as `not_pinned` and CPU frequency scaling is uncontrolled on consumer OS environments, introducing scheduling jitter across repetitions.
 4. **Sampled Tail Latency:** Latency percentiles (`p50`, `p95`, `p99`, `max`) rely on strided sampling (`--latency-stride 64`) with Algorithm R reservoir fallback rather than tracing every operation, balancing memory overhead against exactness on extreme multi-million-op runs.

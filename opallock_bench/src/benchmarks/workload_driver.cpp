@@ -12,7 +12,8 @@ namespace {
 [[nodiscard]] std::string to_lower(std::string_view s) {
     std::string out;
     out.reserve(s.size());
-    for (unsigned char ch : s) {
+    for (const char raw_ch : s) {
+        const auto ch = static_cast<unsigned char>(raw_ch);
         out.push_back(static_cast<char>(std::tolower(ch)));
     }
     return out;

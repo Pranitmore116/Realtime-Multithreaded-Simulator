@@ -152,6 +152,12 @@ void run_mixed_workload_stress(opallock::LockMode mode) {
         w.join();
     }
 
+    if (torn_values.load() > 0 || invalid_scan_order.load() > 0 || failed_inserts.load() > 0) {
+        std::cerr << "[DIAG] mode=" << to_string(mode)
+                  << " torn=" << torn_values.load()
+                  << " scan_err=" << invalid_scan_order.load()
+                  << " ins_err=" << failed_inserts.load() << '\n';
+    }
     CONC_CHECK(torn_values.load() == 0);
     CONC_CHECK(invalid_scan_order.load() == 0);
     CONC_CHECK(failed_inserts.load() == 0);
@@ -170,7 +176,22 @@ void run_mixed_workload_stress(opallock::LockMode mode) {
         for (std::size_t idx = 0; idx < kInsertsPerThread; ++idx) {
             const Key k = static_cast<Key>((idx * kThreads + tid) * 2 + 1);
             Value v = 0;
-            CONC_CHECK(tree.get(k, v) == IndexStatus::Ok && value_matches_key(k, v));
+            const IndexStatus st = tree.get(k, v);
+            if (st != IndexStatus::Ok || !value_matches_key(k, v)) {
+                std::vector<KeyValue> ctx_scan;
+                (void)tree.range_scan(k >= 4 ? k - 4 : 0, 10, ctx_scan);
+                std::cerr << "[DIAG] mode=" << to_string(mode)
+                          << " missing/mismatch k=" << k
+                          << " status=" << static_cast<int>(st)
+                          << " v_hi=" << (v >> 32)
+                          << " v_lo=" << (v & 0xFFFFFFFFULL)
+                          << " neighbors:";
+                for (const auto& kv : ctx_scan) {
+                    std::cerr << " (" << kv.key << ":" << (kv.value >> 32) << "," << (kv.value & 0xFFFFFFFFULL) << ")";
+                }
+                std::cerr << '\n';
+            }
+            CONC_CHECK(st == IndexStatus::Ok && value_matches_key(k, v));
         }
     }
 
