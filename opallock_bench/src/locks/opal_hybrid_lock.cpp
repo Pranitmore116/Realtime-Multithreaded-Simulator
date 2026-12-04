@@ -100,7 +100,8 @@ bool OpalHybridLock::validate_read(VersionToken token) const noexcept {
     if (!token.is_quiescent()) {
         return false;
     }
-    return version_.load(std::memory_order_acquire) == token.version;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return version_.load(std::memory_order_relaxed) == token.version;
 }
 
 std::uint64_t OpalHybridLock::current_version() const noexcept {

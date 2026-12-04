@@ -64,7 +64,8 @@ bool VersionedLock::validate_read(VersionToken token) const noexcept {
     if (!token.is_quiescent()) {
         return false;
     }
-    const std::uint64_t current = version_.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const std::uint64_t current = version_.load(std::memory_order_relaxed);
     return current == token.version;
 }
 
