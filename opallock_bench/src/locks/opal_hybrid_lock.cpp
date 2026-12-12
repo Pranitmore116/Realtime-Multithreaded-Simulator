@@ -113,6 +113,9 @@ bool OpalHybridLock::try_submit_update(const UpdateBatchTask& task) noexcept {
 }
 
 std::size_t OpalHybridLock::drain_under_data_gate_locked(std::size_t batch_limit) noexcept {
+    if (!batcher_.has_ready_task()) {
+        return 0;
+    }
     combiner_completions_.clear();
     data_gate_.lock();
     const std::uint64_t entry_v = version_.load(std::memory_order_relaxed);

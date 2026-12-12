@@ -25,7 +25,7 @@ namespace {
 
 void print_usage(std::string_view program_name) {
     std::cout
-        << "OpalLock-Bench v0.4.0 (Phase 4 Benchmark Harness & YCSB Pipeline)\n"
+        << "OpalLock-Bench v0.4.0 (C++20 Benchmark Harness & YCSB Pipeline)\n"
         << "Usage: " << program_name << " [OPTIONS]\n\n"
         << "Config & Inspection Options:\n"
         << "  --help, -h                     Show this help message and exit.\n"
@@ -165,7 +165,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--version" || arg == "-v") {
-            std::cout << "OpalLock-Bench v0.4.0 (C++20 Phase 4 Benchmark Harness)\n";
+            std::cout << "OpalLock-Bench v0.4.0 (C++20 Benchmark Harness)\n";
             return 0;
         }
         if (arg == "--validate-only") {
@@ -436,7 +436,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (!run_requested) {
-        std::cout << "OpalLock-Bench v0.4.0 — Phase 4 Benchmark Harness\n";
+        std::cout << "OpalLock-Bench v0.4.0 — Benchmark Harness\n";
         print_environment_summary(collect_environment_metadata());
         std::cout << "\nUse --help for CLI benchmark options, --validate-correctness to run equivalence checks,\n"
                   << "or --run / --workload <A|B|E|phase-shift> / --smoke to execute benchmarks.\n";

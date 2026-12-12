@@ -11,7 +11,7 @@
 
 namespace opallock::benchmarks {
 
-/// Benchmark workload profiles implemented in Phase 4.
+/// Benchmark workload profiles supported by the OpalLock-Bench harness.
 ///   - WorkloadA:  50% GET, 50% UPDATE
 ///   - WorkloadB:  95% GET,  5% UPDATE
 ///   - WorkloadE:  95% RANGE_SCAN, 5% INSERT (scan-heavy custom profile, default length 20;

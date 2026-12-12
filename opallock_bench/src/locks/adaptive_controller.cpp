@@ -168,7 +168,21 @@ AdaptivePolicy AdaptivePhaseController::evaluate(
         return policy_for_state(state_);
     }
 
-    const auto [desired, reason] = compute_next_state_with_hysteresis(state_, obs);
+    constexpr double kEmaAlpha = 0.35;
+    if (!ema_initialized_) {
+        ema_abort_rate_ = obs.optimistic_abort_rate;
+        ema_write_ratio_ = obs.write_ratio;
+        ema_initialized_ = true;
+    } else {
+        ema_abort_rate_ = kEmaAlpha * obs.optimistic_abort_rate + (1.0 - kEmaAlpha) * ema_abort_rate_;
+        ema_write_ratio_ = kEmaAlpha * obs.write_ratio + (1.0 - kEmaAlpha) * ema_write_ratio_;
+    }
+
+    AdaptiveObservation smoothed_obs = obs;
+    smoothed_obs.optimistic_abort_rate = ema_abort_rate_;
+    smoothed_obs.write_ratio = ema_write_ratio_;
+
+    const auto [desired, reason] = compute_next_state_with_hysteresis(state_, smoothed_obs);
     if (desired != state_) {
         const auto since_last =
             std::chrono::duration_cast<std::chrono::milliseconds>(now - last_transition_time_).count();
@@ -228,7 +242,7 @@ AdaptiveObservation AdaptivePhaseController::compute_observation(
         curr.optimistic_validations_failed >= prev.optimistic_validations_failed
             ? curr.optimistic_validations_failed - prev.optimistic_validations_failed
             : 0;
-    if (d_att > 0) {
+    if (d_att >= 128) {
         obs.optimistic_abort_rate = static_cast<double>(d_fail) / static_cast<double>(d_att);
     }
 
@@ -250,7 +264,7 @@ AdaptiveObservation AdaptivePhaseController::compute_observation(
             ? (curr.leaf_splits + curr.internal_splits + curr.root_splits) -
                   (prev.leaf_splits + prev.internal_splits + prev.root_splits)
             : 0;
-    if (d_writes > 0) {
+    if (d_writes >= 64) {
         obs.smo_frequency = static_cast<double>(d_smos) / static_cast<double>(d_writes);
     }
 
@@ -258,7 +272,7 @@ AdaptiveObservation AdaptivePhaseController::compute_observation(
         curr.lock_wait_ns >= prev.lock_wait_ns ? curr.lock_wait_ns - prev.lock_wait_ns : 0;
     const std::uint64_t d_wait_samples =
         curr.lock_wait_samples >= prev.lock_wait_samples ? curr.lock_wait_samples - prev.lock_wait_samples : 0;
-    if (d_wait_samples > 0) {
+    if (d_wait_samples >= 32) {
         obs.avg_lock_wait_ns = d_wait / d_wait_samples;
     }
 
@@ -310,6 +324,9 @@ void AdaptivePhaseController::reset(std::chrono::steady_clock::time_point now) {
     last_eval_time_ = now;
     last_transition_time_ = now;
     has_transitioned_ = false;
+    ema_initialized_ = false;
+    ema_abort_rate_ = 0.0;
+    ema_write_ratio_ = 0.0;
     state_transitions_ = 0;
     last_transition_epoch_ns_ = 0;
     time_in_low_ns_ = 0;

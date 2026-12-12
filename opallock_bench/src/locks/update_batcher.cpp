@@ -70,6 +70,11 @@ void UpdateBatcher::release_combiner() noexcept {
     combiner_active_.store(false, std::memory_order_release);
 }
 
+bool UpdateBatcher::has_ready_task() const noexcept {
+    const Slot& slot = slots_[static_cast<std::size_t>(dequeue_pos_ % capacity_)];
+    return slot.seq.load(std::memory_order_acquire) == (dequeue_pos_ + 1);
+}
+
 std::size_t UpdateBatcher::drain_ready_tasks(
     void* default_node_payload,
     std::size_t batch_limit,

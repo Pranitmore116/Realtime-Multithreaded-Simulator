@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 project(
     OpalLockBench
     VERSION 0.4.0
-    DESCRIPTION "OpalLock-Bench: Operation-Aware Hybrid Locking Research Benchmark (Phase 4)"
+    DESCRIPTION "OpalLock-Bench: Operation-Aware Hybrid Locking Research Benchmark"
     LANGUAGES CXX
 )
 
@@ -113,7 +113,7 @@ target_compile_definitions(opallock_common
     PRIVATE
         OPALLOCK_GIT_COMMIT_STR="${OPALLOCK_GIT_COMMIT_VAL}"
         OPALLOCK_CMAKE_BUILD_TYPE="$<IF:$<BOOL:${CMAKE_CONFIGURATION_TYPES}>,$<CONFIG>,${CMAKE_BUILD_TYPE}>"
-        OPALLOCK_OPT_FLAGS_STR="$<IF:$<BOOL:${MSVC}>,MSVC_$<CONFIG>,${CMAKE_BUILD_TYPE}>"
+        OPALLOCK_OPT_FLAGS_STR="$<IF:$<BOOL:${MSVC}>,$<IF:$<CONFIG:Debug>,/Od /W4 /permissive-,/O2 /DNDEBUG /W4 /permissive->,$<IF:$<CONFIG:Debug>,-O0 -g -Wall -Wextra -Wpedantic,-O3 -DNDEBUG -Wall -Wextra -Wpedantic>>"
 )
 target_link_libraries(opallock_common
     PUBLIC
@@ -134,7 +134,7 @@ target_link_libraries(opallock_bench
         opallock_warnings
 )
 
-# CTest integration and Phase 1-4 test suites.
+# CTest integration and test suites.
 include(CTest)
 if(BUILD_TESTING)
     add_executable(opallock_foundation_tests tests/foundation_tests.cpp)

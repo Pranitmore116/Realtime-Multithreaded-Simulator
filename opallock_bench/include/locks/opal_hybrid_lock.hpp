@@ -24,7 +24,7 @@ struct BatchFlushTelemetry {
 /// OPAL-inspired operation-aware hybrid synchronization primitive.
 ///
 /// Inspired by "Opal: Operation-Aware Hybrid Locking for Modern In-Memory Indexes"
-/// (VLDB 2026, RS3Lab), coordinating three distinct operation paths:
+/// (VLDB 2026), coordinating three distinct operation paths:
 ///   1. Read Path (Optimistic Version Validation):
 ///      `try_begin_read()` / `validate_read()` over an even/odd atomic version word,
 ///      with bounded retries and `FallbackReadGuard` (`shared_lock` on `data_gate_`).

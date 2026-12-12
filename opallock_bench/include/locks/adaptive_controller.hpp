@@ -34,8 +34,8 @@ struct AdaptiveTransitionEvent {
 /// Configurable thresholds, hysteresis bands, and cooldown policy.
 struct AdaptiveControllerConfig {
     bool enabled{false};
-    std::uint64_t cooldown_ms{50};
-    std::uint64_t evaluation_interval_ops{256};
+    std::uint64_t cooldown_ms{250};
+    std::uint64_t evaluation_interval_ops{16384};
 
     // Enter / exit hysteresis thresholds for optimistic validation failure rate.
     double moderate_enter_abort_rate{0.15};
@@ -141,6 +141,9 @@ private:
     std::chrono::steady_clock::time_point last_eval_time_;
     std::chrono::steady_clock::time_point last_transition_time_;
     bool has_transitioned_{false};
+    bool ema_initialized_{false};
+    double ema_abort_rate_{0.0};
+    double ema_write_ratio_{0.0};
 
     std::uint64_t state_transitions_{0};
     std::uint64_t last_transition_epoch_ns_{0};

@@ -29,7 +29,7 @@ struct IndexStats {
 
 /// Pure abstract interface for concurrent ordered in-memory indexes.
 ///
-/// All operations must remain thread-safe once implemented in Phases 2-3.
+/// All operations must remain thread-safe in concrete concurrent index implementations.
 class IConcurrentIndex {
 public:
     IConcurrentIndex() = default;

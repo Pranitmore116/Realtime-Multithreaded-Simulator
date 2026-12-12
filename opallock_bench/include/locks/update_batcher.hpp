@@ -59,6 +59,9 @@ public:
     [[nodiscard]] bool try_become_combiner() noexcept;
     void release_combiner() noexcept;
 
+    /// Check whether the next FIFO slot is ready to drain (caller must hold combiner role).
+    [[nodiscard]] bool has_ready_task() const noexcept;
+
     /// Drain up to `batch_limit` ready tasks in strict FIFO order, invoking
     /// `task.apply_fn(default_node_payload, task.context)` for each.
     /// Collected completion pointers are appended to `completions_out` so the

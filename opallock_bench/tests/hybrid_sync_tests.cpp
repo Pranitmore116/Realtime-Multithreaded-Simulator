@@ -481,16 +481,23 @@ void test_adaptive_phase_controller() {
     HYBRID_CHECK(ctrl.current_policy_fast().state == AdaptiveContentionState::LowContention);
     HYBRID_CHECK(ctrl.current_policy_fast().target_batch_size == cfg.low_batch_size);
 
-    // 1. Low contention stays LOW
+    // 1. Low contention stays LOW (initializes EMA at abort=0.02, write=0.05)
     auto p = ctrl.evaluate(
         AdaptiveObservation{.optimistic_abort_rate = 0.02, .write_ratio = 0.05},
         t0 + std::chrono::milliseconds(10)
     );
     HYBRID_CHECK(p.state == AdaptiveContentionState::LowContention);
 
-    // 2. Read-heavy -> moderate write/abort triggers MODERATE after cooldown
+    // 2. Single transient moderate spike is damped by EMA (alpha=0.35),
+    //    then sustained moderate workload triggers MODERATE after cooldown.
     p = ctrl.evaluate(
-        AdaptiveObservation{.optimistic_abort_rate = 0.20, .write_ratio = 0.40},
+        AdaptiveObservation{.optimistic_abort_rate = 0.25, .write_ratio = 0.50},
+        t0 + std::chrono::milliseconds(30)
+    );
+    HYBRID_CHECK(p.state == AdaptiveContentionState::LowContention);
+
+    p = ctrl.evaluate(
+        AdaptiveObservation{.optimistic_abort_rate = 0.25, .write_ratio = 0.50},
         t0 + std::chrono::milliseconds(60)
     );
     HYBRID_CHECK(p.state == AdaptiveContentionState::ModerateContention);
@@ -498,7 +505,7 @@ void test_adaptive_phase_controller() {
 
     // 3. Cooldown prevents immediate jump to HIGH within 50ms window
     p = ctrl.evaluate(
-        AdaptiveObservation{.optimistic_abort_rate = 0.60, .write_ratio = 0.90},
+        AdaptiveObservation{.optimistic_abort_rate = 0.90, .write_ratio = 0.98},
         t0 + std::chrono::milliseconds(80)
     );
     HYBRID_CHECK(p.state == AdaptiveContentionState::ModerateContention);
@@ -506,7 +513,7 @@ void test_adaptive_phase_controller() {
 
     // 4. After cooldown expires, transitions to HIGH with bounded backpressure & tight retries
     p = ctrl.evaluate(
-        AdaptiveObservation{.optimistic_abort_rate = 0.55, .write_ratio = 0.85, .queue_utilization = 0.80},
+        AdaptiveObservation{.optimistic_abort_rate = 0.70, .write_ratio = 0.90, .queue_utilization = 0.80},
         t0 + std::chrono::milliseconds(120)
     );
     HYBRID_CHECK(p.state == AdaptiveContentionState::HighContention);
@@ -514,23 +521,26 @@ void test_adaptive_phase_controller() {
     HYBRID_CHECK(p.optimistic_max_retries == cfg.high_optimistic_max_retries);
     HYBRID_CHECK(p.backpressure_spins == cfg.high_backpressure_spins);
 
-    // 5. Hysteresis band: abort_rate = 0.30 (between high_exit 0.25 and high_enter 0.40)
-    //    must HOLD HighContention instead of oscillating.
+    // 5. Hysteresis band: smoothed abort_rate (~0.3516) sits between high_exit (0.25)
+    //    and high_enter (0.40), holding HighContention instead of oscillating.
     p = ctrl.evaluate(
-        AdaptiveObservation{.optimistic_abort_rate = 0.30, .write_ratio = 0.55},
+        AdaptiveObservation{.optimistic_abort_rate = 0.05, .write_ratio = 0.20},
         t0 + std::chrono::milliseconds(200)
     );
     HYBRID_CHECK(p.state == AdaptiveContentionState::HighContention);
 
-    // 6. Drop below moderate_exit recovers cleanly to LOW after cooldown
-    p = ctrl.evaluate(
-        AdaptiveObservation{.optimistic_abort_rate = 0.01, .write_ratio = 0.05},
-        t0 + std::chrono::milliseconds(260)
-    );
+    // 6. Sustained low contention eases EMA first to MODERATE (High -> Moderate)
+    //    and then back to LOW (Moderate -> Low) once hysteresis exit & cooldown expire.
+    for (int step = 0; step < 4; ++step) {
+        p = ctrl.evaluate(
+            AdaptiveObservation{.optimistic_abort_rate = 0.0, .write_ratio = 0.0},
+            t0 + std::chrono::milliseconds(260 + step * 60)
+        );
+    }
     HYBRID_CHECK(p.state == AdaptiveContentionState::LowContention);
 
-    const auto m = ctrl.metrics_snapshot(t0 + std::chrono::milliseconds(300));
-    HYBRID_CHECK(m.state_transitions == 3);
+    const auto m = ctrl.metrics_snapshot(t0 + std::chrono::milliseconds(500));
+    HYBRID_CHECK(m.state_transitions == 4);
     HYBRID_CHECK(m.cooldown_activations == 1);
     HYBRID_CHECK(m.time_in_low_ns > 0);
     HYBRID_CHECK(m.time_in_moderate_ns > 0);

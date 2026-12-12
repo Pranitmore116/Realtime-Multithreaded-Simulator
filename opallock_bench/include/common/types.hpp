@@ -49,7 +49,7 @@ enum class LockMode : std::uint8_t {
     /// OPAL-inspired operation-aware hybrid lock:
     /// optimistic reads, lightweight function-pointer batched updates, MCS SMOs.
     OpalHybrid = 3,
-    /// Original OpalLock-Bench extension (planned for a later phase; distinct from VLDB 2026 Opal).
+    /// Original OpalLock-Bench adaptive extension (distinct from VLDB 2026 Opal).
     AdaptiveExtension = 4
 };
 
@@ -78,7 +78,7 @@ enum class WorkloadPreset : std::uint8_t {
     Custom = 4
 };
 
-/// Indicates whether a synchronization primitive or index is a Phase 1 interface stub
+/// Indicates whether a synchronization primitive or index is a stub interface
 /// or a functional implementation.
 enum class ImplementationStatus : std::uint8_t {
     StubOnly = 0,

@@ -32,6 +32,14 @@ LOCK_DISPLAY: Dict[str, str] = {
     "adaptive_extension": "OPAL Hybrid + Adaptive",
 }
 
+LOCK_STYLES: Dict[str, Tuple[str, str]] = {
+    "adaptive_extension": ("#1f77b4", "o"),
+    "opal_hybrid": ("#2ca02c", "s"),
+    "optimistic_version": ("#d62728", "^"),
+    "mcs_exclusive": ("#ff7f0e", "D"),
+    "pessimistic_rw": ("#9467bd", "v"),
+}
+
 
 def _select_scalability_slice(
     stats_list: List[ConfigurationStats],
@@ -132,6 +140,7 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
         for r in rows:
             by_mode.setdefault(r.lock_mode, []).append(r)
 
+        max_upper = 0.0
         for mode, mrows in sorted(by_mode.items()):
             mrows.sort(key=lambda r: r.context.thread_count)
             xs = [r.context.thread_count for r in mrows]
@@ -144,18 +153,31 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
                 (r.ci95_high_mops - r.mean_throughput_mops) if r.ci95_high_mops is not None else 0.0
                 for r in mrows
             ]
+            for y, eh in zip(ys, yerr_high):
+                max_upper = max(max_upper, y + eh)
             label = LOCK_DISPLAY.get(mode, mode)
+            color, marker = LOCK_STYLES.get(mode, ("#333333", "o"))
             if any(e > 0.0 for e in yerr_high):
-                ax.errorbar(xs, ys, yerr=[yerr_low, yerr_high], marker="o", capsize=4, label=label)
+                ax.errorbar(
+                    xs,
+                    ys,
+                    yerr=[yerr_low, yerr_high],
+                    color=color,
+                    marker=marker,
+                    markersize=6.0,
+                    linewidth=1.8,
+                    capsize=4,
+                    label=label,
+                )
             else:
-                ax.plot(xs, ys, marker="o", label=label)
+                ax.plot(xs, ys, color=color, marker=marker, markersize=6.0, linewidth=1.8, label=label)
 
         thread_ticks = sorted({r.context.thread_count for r in rows})
         ax.set_xticks(thread_ticks)
         ax.set_xticklabels([str(t) for t in thread_ticks])
         ax.set_xlabel("Thread Count")
         ax.set_ylabel("Throughput (Million ops/sec)")
-        ax.set_ylim(bottom=0.0)
+        ax.set_ylim(bottom=0.0, top=(max_upper * 1.15 if max_upper > 0.0 else 1.0))
         ax.set_title(f"Throughput Scalability — {wl} ({dist}, N={ds_size:,})")
         ax.grid(True, linestyle="--", alpha=0.4)
         ax.legend(frameon=True, loc="upper left")
@@ -239,7 +261,7 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
         ]
         dataset_size = int(matching_valid[0]["dataset_size"]) if matching_valid else 0
 
-        fig, ax = plt.subplots(figsize=(9.2, 5.0), dpi=300)
+        fig, ax = plt.subplots(figsize=(9.6, 5.6), dpi=300)
         by_mode_ts: Dict[str, List[Dict[str, object]]] = {}
         for row in ts_subset:
             by_mode_ts.setdefault(str(row["lock_mode"]), []).append(row)
@@ -251,7 +273,16 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
             xs = [float(p["elapsed_seconds"]) for p in pts]
             ys = [float(p["interval_throughput_mops"]) for p in pts]
             max_y = max([max_y, *ys])
-            ax.plot(xs, ys, marker="o", markersize=4.5, linewidth=1.8, label=LOCK_DISPLAY.get(mode, mode))
+            color, marker = LOCK_STYLES.get(mode, ("#333333", "o"))
+            ax.plot(
+                xs,
+                ys,
+                color=color,
+                marker=marker,
+                markersize=4.8,
+                linewidth=1.8,
+                label=LOCK_DISPLAY.get(mode, mode),
+            )
             for p in pts:
                 if transition_x is None and p["phase_label"] == "phase_2_write_heavy":
                     transition_x = float(p["elapsed_seconds"])
@@ -298,14 +329,19 @@ def generate_figures(results_dir: Path, figures_dir: Path, check_only: bool = Fa
         ax.set_ylabel("Interval Throughput (Million ops/sec)")
         ax.set_ylim(bottom=0.0, top=(max_y * 1.15 if max_y > 0.0 else 1.0))
         if dataset_size > 0:
-            ax.set_title(
-                f"Phase-Shift Workload Adaptation Over Time (N={dataset_size:,}, Threads={selected_threads})"
-            )
+            title = f"Phase-Shift Workload Adaptation Over Time (N={dataset_size:,}, Threads={selected_threads})"
         else:
-            ax.set_title(f"Phase-Shift Workload Adaptation Over Time (Threads={selected_threads})")
+            title = f"Phase-Shift Workload Adaptation Over Time (Threads={selected_threads})"
         ax.grid(True, linestyle="--", alpha=0.4)
-        ax.legend(frameon=True, loc="upper right")
-        fig.tight_layout()
+        ax.legend(
+            frameon=True,
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=3,
+            fontsize=8.5,
+        )
+        fig.suptitle(title, y=0.98, fontsize=12)
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
         fig.savefig(figures_dir / "phase_shift_adaptation.png", dpi=300)
         plt.close(fig)
         print(f"[generate_plots] Wrote {figures_dir / 'phase_shift_adaptation.png'}")
